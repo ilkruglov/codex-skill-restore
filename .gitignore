@@ -1,0 +1,7 @@
+.tmp/
+__pycache__/
+.ruff_cache/
+*.py[cod]
+
+# Keep local work plans and session context out of published snapshots.
+/docs/plans/

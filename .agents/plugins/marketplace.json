@@ -1,0 +1,10 @@
+{
+  "name": "codex-skill-restore",
+  "interface": {"displayName": "Codex Skill Restore"},
+  "plugins": [{
+    "name": "codex-skill-restore",
+    "source": {"source": "local", "path": "./plugins/codex-skill-restore"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+    "category": "Productivity"
+  }]
+}
