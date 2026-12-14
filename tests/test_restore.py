@@ -1,9 +1,12 @@
+import fcntl
 import json
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -17,6 +20,11 @@ import restore as r
 
 def marker_command(*args: str) -> str:
     return shlex.join(["python3", "-I", r.__file__, *args])
+
+
+def single_command(raw: str) -> list[str]:
+    commands = r.marker_commands(r.marker_script(raw))
+    return commands[0] if len(commands) == 1 else []
 
 
 class Recovery(unittest.TestCase):
@@ -34,11 +42,12 @@ class Recovery(unittest.TestCase):
             "transcript_path": str(self.log),
             "cwd": str(self.home),
         }
+        self.actual_catalog = r.catalog
         self.rows = []
         for attr, value in [
             ("HOME", self.home),
             ("CODEX", self.home),
-            ("catalog", lambda _cwd: self.rows),
+            ("catalog", lambda _cwd: r.Catalog(self.rows)),
         ]:
             m = patch.object(r, attr, value)
             m.start()
@@ -213,6 +222,7 @@ class Recovery(unittest.TestCase):
         self.emit(
             "response_item",
             type="function_call",
+            name="exec_command",
             call_id="q",
             arguments=json.dumps(
                 {"cmd": f'python3 -I "{r.__file__}" use "abc:long" "{self.file}"'}
@@ -238,13 +248,13 @@ class Recovery(unittest.TestCase):
             stamp = r.receipt(args)
             self.assertIsNone(
                 r.stamped(
-                    r.command_args(f"grep -A 6 'restore.py {action} abc:long' old.log"),
+                    single_command(f"grep -A 6 'restore.py {action} abc:long' old.log"),
                     stamp,
                 )
             )
             self.assertIsNone(
                 r.stamped(
-                    r.command_args(
+                    single_command(
                         f"text(await tools.exec_command({{cmd:\"grep -A 6 'restore.py {action} abc:long' old.log\"}}))"
                     ),
                     stamp,
@@ -327,6 +337,7 @@ class Recovery(unittest.TestCase):
         self.emit(
             "response_item",
             type="function_call",
+            name="exec_command",
             call_id="r",
             arguments=json.dumps({"cmd": "cat restore.py"}),
         )
@@ -342,6 +353,7 @@ class Recovery(unittest.TestCase):
         self.emit(
             "response_item",
             type="function_call",
+            name="exec_command",
             call_id="d",
             arguments=json.dumps({"cmd": cmd}),
         )
@@ -351,7 +363,11 @@ class Recovery(unittest.TestCase):
             call_id="d",
             output="command cancelled",
         )
-        self.assertIn("could not be verified", self.recover())
+        warning = self.recover()
+        self.assertIn("could not be verified", warning)
+        self.emit_hook(warning)
+        self.emit("compacted")
+        self.assertNotIn("could not be verified", self.recover())
         self.assertIn("начало", self.recover())
 
     def test_command_variants(self) -> None:
@@ -359,12 +375,12 @@ class Recovery(unittest.TestCase):
         call = 'tools.exec_command({workdir:"/dir", cmd:' + json.dumps(cmd) + "})"
         stamp = r.receipt(["done", "abc:long"])
         self.assertIsNotNone(
-            r.stamped(r.command_args("text(await " + call + ")"), stamp)
+            r.stamped(single_command("text(await " + call + ")"), stamp)
         )
         self.assertIsNone(
-            r.stamped(r.command_args("// " + call + '\ntext(load("older"))'), stamp)
+            r.stamped(single_command("// " + call + '\ntext(load("older"))'), stamp)
         )
-        self.assertIsNone(r.stamped(r.command_args('text("' + call + '")'), stamp))
+        self.assertIsNone(r.stamped(single_command('text("' + call + '")'), stamp))
 
     def test_growing_skill_rejected(self) -> None:
         self.select(self.file)
@@ -379,11 +395,11 @@ class Recovery(unittest.TestCase):
         cmd = marker_command("done", "abc:long")
         invocation = "text(await tools.exec_command({cmd:" + json.dumps(cmd) + "}))"
         self.assertTrue(
-            r.command_args('// @exec: {"yield_time_ms": 10000}\n' + invocation)
+            single_command('// @exec: {"yield_time_ms": 10000}\n' + invocation)
         )
-        self.assertFalse(r.command_args("// " + invocation + '\ntext(load("log"))'))
+        self.assertFalse(single_command("// " + invocation + '\ntext(load("log"))'))
         self.assertFalse(
-            r.command_args(
+            single_command(
                 'text(await tools.exec_command({workdir:"/dir", // example, cmd:"'
                 + cmd
                 + '",\ncmd:"cat sample"}))'
@@ -405,35 +421,37 @@ class Recovery(unittest.TestCase):
                     + json.dumps(cmd)
                     + "}))"
                 )
-                self.assertEqual(r.command_args(call), ["done", "abc:long"])
+                self.assertEqual(single_command(call), ["done", "abc:long"])
         example = '/* example, cmd:"' + cmd + '", */'
         call = (
             'text(await tools.exec_command({workdir:"/dir", '
             + example
             + ' cmd:"cat log"}))'
         )
-        self.assertFalse(r.command_args(call))
+        self.assertFalse(single_command(call))
 
     def test_parallel_delivery(self) -> None:
         state = r.History({}, set(), False, True, "window", "turn")
         data = self.home / "plugin-data"
-        check = Path.is_file
         barrier = Barrier(2)
+        lock = fcntl.flock
+        acquired = []
 
-        def synced_check(path: Path) -> bool:
-            exists = check(path)
+        def synced_lock(fd: object, mode: int) -> None:
             barrier.wait(timeout=3)
-            return exists
+            lock(fd, mode)
+            acquired.append(mode)
 
         def deliver(_: int) -> bool:
             return r.duplicate(self.event, state)
 
         with (
             patch.dict("os.environ", {"PLUGIN_DATA": str(data)}),
-            patch.object(Path, "is_file", synced_check),
+            patch.object(fcntl, "flock", synced_lock),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             self.assertCountEqual(pool.map(deliver, range(2)), [True, False])
+        self.assertEqual(acquired, [fcntl.LOCK_EX] * 2)
 
     def test_resume_without_history_has_no_false_compaction(self) -> None:
         self.event.update(source="resume", transcript_path=None)
@@ -443,6 +461,7 @@ class Recovery(unittest.TestCase):
         self.emit(
             "response_item",
             type="function_call",
+            name="exec_command",
             call_id="d",
             arguments=json.dumps({"cmd": marker_command("done", "abc:long")}),
         )
@@ -503,6 +522,7 @@ class Recovery(unittest.TestCase):
             self.emit(
                 "response_item",
                 type="custom_tool_call",
+                name="exec",
                 call_id="a",
                 input=f"text(await tools.exec_command({{cmd:{json.dumps(marker_command(*args))}}}))",
             )
@@ -532,6 +552,7 @@ class Recovery(unittest.TestCase):
         self.emit(
             "response_item",
             type="function_call",
+            name="exec_command",
             call_id="c",
             arguments=json.dumps({"cmd": marker_command(*args)}),
         )
@@ -675,17 +696,19 @@ class Recovery(unittest.TestCase):
             self.emit(
                 "response_item",
                 type="custom_tool_call",
+                name="exec",
                 call_id=op,
                 input=f"await eval(load('run'))({json.dumps(cmd)})",
             )
-            self.emit_command(cmd, stamp + "\\n")
-            self.emit(
-                "response_item",
-                type="custom_tool_call_output",
-                call_id=op,
-                output=stamp,
-            )
-            self.assertEqual("DEMO-ORIGINAL" in self.recover(), op == "use")
+            if op == "use":
+                self.emit_command(cmd, stamp + "\\n")
+            self.tool_output(op, stamp, custom=True)
+            if op == "done":
+                self.assertIn("could not be verified", self.recover())
+                self.emit_command(cmd, stamp)
+            result = self.recover()
+            self.assertEqual("DEMO-ORIGINAL" in result, op == "use")
+            self.assertNotIn("could not be verified", result)
 
     def test_command_evidence_requires_success_and_direct_call(self) -> None:
         path = self.project_skill()
@@ -800,7 +823,7 @@ class Recovery(unittest.TestCase):
                     "path": str(path),
                     "scope": "repo",
                 }
-                _, notice = r.resolve(skill, [row], set(), path.parents[3])
+                _, notice = r.resolve(skill, r.Catalog([row]), set(), path.parents[3])
                 self.assertEqual(notice, "")
 
     def test_nested_agents_under_current_workdir(self) -> None:
@@ -824,6 +847,1556 @@ class Recovery(unittest.TestCase):
             self.emit_command(cmd, r.receipt(["done", "demo"]))
             with self.subTest(prefix=prefix):
                 self.assertNotIn("DEMO-ORIGINAL", self.recover())
+
+    def tool_call(self, name: str, ident: str, *, custom: bool = False) -> None:
+        self.emit(
+            "response_item",
+            type="custom_tool_call" if custom else "function_call",
+            name=name,
+            call_id=ident,
+            arguments='{"token":"PRIVATE_ARG"}',
+        )
+
+    def tool_output(self, ident: str, data: object, *, custom: bool = False) -> None:
+        self.emit(
+            "response_item",
+            type="custom_tool_call_output" if custom else "function_call_output",
+            call_id=ident,
+            output=data,
+        )
+
+    def test_tool_locations_and_untrusted_text(self) -> None:
+        self.tool_call("upload", "call_a")
+        self.tool_call("inspect", "call_b")
+        self.tool_output("call_a", {"message": "PRIVATE_RESULT", "task_id": "EXTERNAL"})
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "McpToolCall",
+                "server": "local",
+                "tool": "lookup",
+                "id": "exec-123",
+                "status": "completed",
+                "arguments": {"key": "MCP_SECRET"},
+                "result": {"content": [{"text": "MCP_OUTPUT"}]},
+            },
+        )
+        result = self.recover()
+        self.assertIn("upload call_a returned L4", result)
+        self.assertIn("inspect call_b unresolved L3", result)
+        self.assertIn("mcp.local.lookup exec-123 completed L5", result)
+        self.assertIn("before repeating", result)
+        for secret in (
+            "PRIVATE_ARG",
+            "PRIVATE_RESULT",
+            "EXTERNAL",
+            "MCP_SECRET",
+            "MCP_OUTPUT",
+        ):
+            self.assertNotIn(secret, result)
+
+    def test_tool_repeat_resume_and_rollback(self) -> None:
+        self.tool_call("publish", "call_before")
+        self.emit(
+            "response_item",
+            type="message",
+            role="user",
+            content=[{"text": "go"}],
+            internal_chat_message_metadata_passthrough={
+                "content_item_kinds": ["user.text"]
+            },
+        )
+        self.tool_output("call_before", "ok")
+        self.tool_call("discarded", "call_new")
+        self.emit("event_msg", type="thread_rolled_back", num_turns=1)
+        self.emit("compacted")
+        self.event["source"] = "resume"
+        first = self.recover()
+        self.assertIn("publish call_before unresolved L2", first)
+        self.assertNotIn("call_new", first)
+        self.emit_hook(first)
+        self.assertNotIn("call_before", self.recover())
+        self.event["source"] = "compact"
+        self.emit("compacted")
+        self.assertEqual(self.recover().count("call_before"), 1)
+
+    def test_tool_revert_uses_the_original_file(self) -> None:
+        ident = str(UUID(int=3))
+        source = self.log.parent / f"rollout-date-{ident}.jsonl"
+        self.tool_call("convert", "call_old")
+        self.tool_output("call_old", "PRIVATE")
+        end = self.log.stat().st_size
+        self.tool_call("discarded", "call_other")
+        self.log.rename(source)
+        self.emit(
+            "session_meta",
+            id="test",
+            history_base={"thread_id": ident, "end_byte_offset": end},
+        )
+        result = self.recover()
+        self.assertIn(f"convert call_old returned {source.name}:L3", result)
+        self.assertNotIn("call_other", result)
+
+    def test_tool_process_hint_closed_by_command_event(self) -> None:
+        self.tool_call("exec", "call_run", custom=True)
+        self.tool_output(
+            "call_run", self.running_process(12345, "DO_NOT_COPY"), custom=True
+        )
+        result = self.recover()
+        self.assertIn("session_hint=12345", result)
+        self.assertNotIn("DO_NOT_COPY", result)
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-1",
+                "process_id": "12345",
+                "command": ["bash", "-c", "SECRET_CMD"],
+                "aggregated_output": "SECRET_OUTPUT",
+                "status": "failed",
+                "exit_code": 2,
+            },
+        )
+        result = self.recover()
+        self.assertNotIn("session_hint=12345", result)
+        self.assertIn("shell exec-1 failed L4 process_id=12345", result)
+        self.assertNotIn("SECRET_", result)
+
+    def test_tool_metadata_filters_invalid_values(self) -> None:
+        self.tool_call("bad\nSECRET_NAME", "call_ok")
+        self.tool_call("name", "bad</skill>SECRET_ID")
+        self.tool_output("call_ok", '{"session_id":12345}')
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "McpToolCall",
+                "server": "host",
+                "tool": "tool",
+                "id": "exec-2",
+                "status": "SECRET_STATUS",
+                "result": "untrusted",
+            },
+        )
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={"type": "AgentMessage", "id": "private", "text": "SECRET_OUTPUT"},
+        )
+        self.emit(
+            "response_item",
+            type="message",
+            role="user",
+            content=[{"text": "call_fake"}],
+        )
+        result = self.recover()
+        self.assertIn("mcp.host.tool exec-2 unknown L5", result)
+        for value in ("SECRET_", "call_fake", "session_hint", "</skill>"):
+            self.assertNotIn(value, result)
+
+    def test_tool_recent_limit_and_skill_priority(self) -> None:
+        self.select(self.file)
+        remaining = r.LIMIT - len(self.recover().encode())
+        self.tool_call("pending", "call_pending")
+        for i in range(40):
+            self.tool_call("query", f"call_{i}")
+            self.tool_output(f"call_{i}", "PRIVATE")
+        result = self.recover()
+        self.assertIn("call_pending", result)
+        self.assertIn("query call_39 ", result)
+        self.assertNotIn("query call_0 ", result)
+        self.assertIn("omitted", result)
+        self.file.write_text(self.file.read_text() + "q" * remaining)
+        self.select(self.file)
+        result = self.recover()
+        self.assertLessEqual(len(result.encode()), r.LIMIT)
+        self.assertIn(self.file.read_text(), result)
+
+    def test_tool_summary_byte_limit(self) -> None:
+        for i in range(12):
+            self.emit(
+                "response_item",
+                type="function_call",
+                name="x" * 128,
+                namespace="m" * 128,
+                call_id=f"{i:03}" + "a" * 125,
+            )
+        out = self.recover()
+        start = out.index(r.TOOL_GUIDE)
+        summary = out[start:]
+        self.assertLessEqual(len(summary.encode()), 4096)
+        self.assertIn("011" + "a" * 125, summary)
+        self.assertIn("omitted", summary)
+
+    def test_tool_started_and_finished(self) -> None:
+        item = {"type": "McpToolCall", "id": "exec-4", "server": "local", "tool": "get"}
+        self.emit("event_msg", type="item_started", item=item)
+        self.assertIn("mcp.local.get exec-4 unresolved L2", self.recover())
+        self.emit(
+            "event_msg", type="item_completed", item=dict(item, status="completed")
+        )
+        result = self.recover()
+        self.assertEqual(result.count("exec-4"), 1)
+        self.assertIn("exec-4 completed L3", result)
+
+    def test_tool_parallel_processes_in_one_exec(self) -> None:
+        self.tool_call("exec", "call_many", custom=True)
+
+        self.tool_output(
+            "call_many",
+            self.running_process(91, "PRIVATE") + self.running_process(92, "PRIVATE"),
+            custom=True,
+        )
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-9",
+                "process_id": "91",
+                "status": "completed",
+                "exit_code": 0,
+            },
+        )
+        result = self.recover()
+        self.assertNotIn("session_hint=91", result)
+        self.assertIn("session_hint=92 L3", result)
+        self.assertNotIn("PRIVATE", result)
+
+    def test_tool_no_false_session_hint_on_process_race(self) -> None:
+        self.tool_call("exec", "call_run", custom=True)
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-3",
+                "process_id": "412",
+                "status": "completed",
+                "exit_code": 0,
+            },
+        )
+        self.tool_output("call_run", self.running_process(412, ""), custom=True)
+        self.assertNotIn("session_hint=412", self.recover())
+
+    def test_tool_namespaces_and_without_receipts(self) -> None:
+        self.emit(
+            "response_item",
+            type="function_call",
+            namespace="cloud",
+            name="submit",
+            call_id="call-1",
+            arguments="{}",
+        )
+        self.emit(
+            "response_item", type="function_call_output", call_id="call-1", output=""
+        )
+        self.assertIn("cloud.submit call-1 returned L3", self.recover())
+        self.emit(
+            "event_msg",
+            type="item_started",
+            item={"type": "CommandExecution", "id": "exec-2", "process_id": "99"},
+        )
+        self.assertIn("shell exec-2 unresolved L4 process_id=99", self.recover())
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-2",
+                "process_id": "99",
+                "status": "declined",
+            },
+        )
+        self.assertIn("shell exec-2 declined L5", self.recover())
+
+    def test_tool_explicit_status_before_generic_receipts(self) -> None:
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={"type": "CommandExecution", "id": "exec-first", "status": "failed"},
+        )
+        for i in range(16):
+            self.tool_call("exec", f"call_{i}", custom=True)
+            self.tool_output(f"call_{i}", "ok", custom=True)
+        result = self.recover()
+        self.assertIn("exec-first failed L2", result)
+        self.assertIn("call_15 returned", result)
+        self.assertIn("omitted", result)
+
+    def test_tool_marker_completion_closes_process_and_start(self) -> None:
+        self.tool_call("exec", "call_1", custom=True)
+        self.tool_output("call_1", self.running_process(56), custom=True)
+        args = ["done", "demo"]
+        item = {
+            "type": "CommandExecution",
+            "id": "exec-mark",
+            "process_id": "56",
+            "command": ["bash", "-lc", marker_command(*args)],
+        }
+        self.emit("event_msg", type="item_started", item=item)
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item=dict(
+                item, status="completed", exit_code=0, aggregated_output=r.receipt(args)
+            ),
+        )
+        result = self.recover()
+        self.assertNotIn("session_hint=56", result)
+        self.assertNotIn("exec-mark unresolved", result)
+
+    @staticmethod
+    def running_process(pid: int, output: str = "NEVER_COPY") -> list[dict[str, str]]:
+        data = {
+            "session_id": pid,
+            "wall_time_seconds": 0.25,
+            "chunk_id": "abc123",
+            "output": output,
+            "original_token_count": 3,
+        }
+        return [{"type": "input_text", "text": json.dumps(data)}]
+
+    def test_tool_wait_delivers_process(self) -> None:
+        self.tool_call("exec", "call_1", custom=True)
+        self.tool_output(
+            "call_1",
+            "Script running with cell ID 7\nWall time 0.2 seconds\nOutput:\n",
+            custom=True,
+        )
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="wait",
+            arguments='{"cell_id":"7"}',
+            call_id="call_2",
+        )
+        self.tool_output("call_2", self.running_process(88))
+        result = self.recover()
+        self.assertIn("session_hint=88 L5", result)
+        self.assertNotIn("NEVER_COPY", result)
+        self.assertNotIn("cell_hint=7", result)
+
+    def test_tool_unfinished_code_mode_cell(self) -> None:
+        self.tool_call("exec", "call_1", custom=True)
+        self.tool_output(
+            "call_1",
+            "Script running with cell ID 7\nWall time 0.2 seconds\nOutput:\n",
+            custom=True,
+        )
+        self.assertIn("cell_hint=7 L3", self.recover())
+
+    def test_tool_catalog_error_is_independent(self) -> None:
+        self.select(self.file)
+        self.tool_call("exec", "call_1", custom=True)
+        self.tool_output("call_1", self.running_process(88), custom=True)
+        with patch.object(r, "catalog", side_effect=OSError("private error")):
+            result = self.recover()
+        self.assertIn("session_hint=88 L4", result)
+        self.assertIn("Skill recovery unavailable", result)
+        self.assertNotIn("private error", result)
+        self.assertNotIn("начало", result)
+        self.assertIn("начало", self.recover())
+
+    def test_tool_incomplete_last_output_preserves_skill(self) -> None:
+        self.select(self.file)
+        self.tool_call("sample", "call_3", custom=True)
+        with self.log.open("ab") as stream:
+            stream.write(
+                b'{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_3","output":"'
+            )
+        result = self.recover()
+        self.assertIn(self.file.read_text(), result)
+        self.assertIn("call_3 unresolved", result)
+        self.assertIn("could not be verified", result)
+        with self.log.open("ab") as stream:
+            stream.write(b"broken\n")
+        # Codex appends LF before continuing an interrupted JSONL record.
+        result = self.recover()
+        self.assertIn("could not be verified", result)
+        self.assertIn("call_3 unresolved", result)
+        self.assertIn(self.file.read_text(), result)
+
+    def test_tool_retry_catalog_failure_with_duplicate_guard(self) -> None:
+        self.select(self.file)
+        self.emit("compacted", window_id="w1")
+        self.emit("event_msg", type="task_started", turn_id="t1")
+        with patch.dict("os.environ", {"PLUGIN_DATA": str(self.home / "data")}):
+            self.event["source"] = "resume"
+            with patch.object(r, "catalog", side_effect=OSError()):
+                self.assertIn("Skill recovery unavailable", self.recover())
+            self.event["source"] = "compact"
+            self.assertIn(self.file.read_text(), self.recover())
+            self.assertEqual(self.recover(), "")
+
+    def test_tool_wait_after_command_finished(self) -> None:
+        self.tool_call("exec", "call_1", custom=True)
+        self.tool_output(
+            "call_1",
+            "Script running with cell ID 7\nWall time 0.2 seconds\nOutput:\n",
+            custom=True,
+        )
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-9",
+                "process_id": "88",
+                "status": "completed",
+                "exit_code": 0,
+            },
+        )
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="wait",
+            arguments='{"cell_id":"7"}',
+            call_id="call_2",
+        )
+        self.tool_output("call_2", self.running_process(88))
+        result = self.recover()
+        self.assertNotIn("session_hint=88", result)
+        self.assertIn("process_id=88", result)
+        self.tool_call("exec", "call_new", custom=True)
+        self.tool_output("call_new", self.running_process(88), custom=True)
+        self.assertIn("session_hint=88", self.recover())
+
+    def test_tool_yield_with_progress(self) -> None:
+        self.tool_call("exec", "call_1", custom=True)
+        self.tool_output(
+            "call_1",
+            [
+                {
+                    "type": "input_text",
+                    "text": "Script running with cell ID 7\nWall time 0.2 seconds\nOutput:\n",
+                },
+                {"type": "input_text", "text": "PRIVATE progress"},
+            ],
+            custom=True,
+        )
+        result = self.recover()
+        self.assertIn("cell_hint=7 L3", result)
+        self.assertNotIn("PRIVATE", result)
+
+    def test_marker_suffixes(self) -> None:
+        args = ["done", "abc:long"]
+        cmd = marker_command(*args)
+        for raw in (
+            cmd + " # done",
+            cmd + " #user's done",
+            cmd + ";",
+            cmd + " 2>&1",
+            cmd + " && echo ok",
+            cmd + " | cat",
+            cmd.replace("python3", "/usr/bin/python3"),
+            cmd.replace(" -I ", " "),
+        ):
+            for direct in (False, True):
+                with self.subTest(raw=raw, direct=direct):
+                    self.select(self.file)
+                    if direct:
+                        self.emit_command(raw, r.receipt(args))
+                    else:
+                        self.emit(
+                            "response_item",
+                            type="function_call",
+                            name="exec_command",
+                            call_id="m",
+                            arguments=json.dumps({"cmd": raw}),
+                        )
+                        self.tool_output("m", r.receipt(args))
+                    self.assertNotIn("начало", self.recover())
+
+    def test_chain_and_mismatched_receipt(self) -> None:
+        a = ["done", "abc:long"]
+        b = ["use", "beta", str(self.add("beta", "BETA-BODY"))]
+        cmd = marker_command(*a) + " && " + marker_command(*b)
+        self.select(self.file)
+        self.emit_command(cmd, r.receipt(b) + "\n" + r.receipt(a))
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertNotIn("BETA-BODY", result)
+        self.assertIn("could not be verified", result)
+        self.emit_command(cmd, r.receipt(a), "failed", 1)
+        self.assertNotIn("начало", self.recover())
+        self.assertNotIn("BETA-BODY", self.recover())
+        self.select(self.file)
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="exec_command",
+            call_id="m",
+            arguments=json.dumps({"cmd": cmd}),
+        )
+        self.tool_output("m", r.receipt(a) + "\n" + r.receipt(b))
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("BETA-BODY", result)
+
+    def test_receipt_must_match_exact_command(self) -> None:
+        self.select(self.file)
+        self.emit_command(
+            marker_command("done", "different"), r.receipt(["done", "abc:long"])
+        )
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertIn("could not be verified", result)
+
+    def test_foreign_or_malformed_command(self) -> None:
+        self.select(self.file)
+        args = ["done", "abc:long"]
+        for name, namespace, cmd in (
+            ("search", "", marker_command(*args)),
+            ("exec_command", "mcp_other", marker_command(*args)),
+            ("exec_command", "", ["cat", "restore.py"]),
+            ("exec_command", "", None),
+        ):
+            self.emit(
+                "response_item",
+                type="function_call",
+                name=name,
+                namespace=namespace,
+                call_id="m",
+                arguments=json.dumps({"cmd": cmd, "note": "restore.py"}),
+            )
+            self.tool_output("m", r.receipt(args))
+            self.assertIn("начало", self.recover())
+
+    def test_image_turn_rolls_back_its_tools_only(self) -> None:
+        self.check_media_rollback("user.image")
+
+    def test_audio_turn_rolls_back_its_tools_only(self) -> None:
+        self.check_media_rollback("user.audio")
+
+    def check_media_rollback(self, media: str) -> None:
+        for kind in ("user.text", media):
+            self.emit(
+                "response_item",
+                type="message",
+                role="user",
+                content=[{}],
+                internal_chat_message_metadata_passthrough={
+                    "content_item_kinds": [kind]
+                },
+            )
+            if kind == "user.text":
+                self.select(self.file)
+                self.tool_call("keep", "call_1")
+            else:
+                self.tool_call("drop", "call_2")
+        self.emit("event_msg", type="thread_rolled_back", num_turns=1)
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertIn("keep call_1", result)
+        self.assertNotIn("drop call_2", result)
+
+    def test_reverted_fork_only_reads_same_child(self) -> None:
+        ident = str(UUID(int=19))
+        old = self.log.parent / f"rollout-child-{ident}.jsonl"
+        self.log.write_bytes(b"")
+        self.emit("session_meta", id="test", forked_from_id="parent")
+        self.select(self.file)
+        self.log.rename(old)
+        self.emit(
+            "session_meta",
+            id="test",
+            forked_from_id="parent",
+            history_base={"thread_id": ident, "end_byte_offset": old.stat().st_size},
+        )
+        self.assertIn("начало", self.recover())
+        old.write_bytes(old.read_bytes().replace(b'"test"', b'"else"'))
+        self.assertNotIn("начало", self.recover())
+
+    def test_zstd_reverted_prefix(self) -> None:
+        ident = str(UUID(int=20))
+        old = self.log.parent / f"rollout-prior-{ident}.jsonl.zst"
+        self.select(self.file)
+        self.tool_call("retained", "call_x")
+        end = self.log.stat().st_size
+        self.tool_call("discarded", "call_y")
+        data = self.log.read_bytes()
+        # Single-segment Zstandard frame containing a final raw block.
+        old.write_bytes(
+            bytes.fromhex("28 b5 2f fd a0")
+            + len(data).to_bytes(4, "little")
+            + (len(data) * 8 + 1).to_bytes(3, "little")
+            + data
+        )
+        self.log.write_bytes(b"")
+        self.emit(
+            "session_meta",
+            id="test",
+            history_base={"thread_id": ident, "end_byte_offset": end},
+        )
+        out = self.recover()
+        self.assertIn("начало", out)
+        self.assertIn(f"retained call_x unresolved {old.name}:L3", out)
+        self.assertNotIn("discarded", out)
+        old.write_bytes(old.read_bytes()[:100])
+        self.assertIn("unavailable", self.recover())
+
+    def test_truncated_zstd_frame_rejected_by_decoder(self) -> None:
+        # A raw final block of three bytes, with the last byte missing.
+        frame = bytes.fromhex("28 b5 2f fd 20 03 19 00 00") + b"abc"
+        self.assertEqual(b"".join(r.zstd_chunks(BytesIO(frame))), b"abc")
+        with self.assertRaises(ValueError):
+            list(r.zstd_chunks(BytesIO(frame[:-1])))
+
+    def test_worktree_trust_requires_backlink(self) -> None:
+        main = self.home / "main"
+        wt = self.home / "wt"
+        main.mkdir()
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=main, capture_output=True, check=True)
+
+        git("init", "-q")
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "test",
+        )
+        git("worktree", "add", "-q", "--detach", str(wt))
+        config = self.home / "config.toml"
+        trust = f'[projects."{main}"]\ntrust_level="trusted"\n'
+        config.write_text(trust)
+        self.assertEqual(r.trusted_project(wt), wt)
+        fake = self.home / "fake"
+        fake.mkdir()
+        (fake / ".git").write_bytes((wt / ".git").read_bytes())
+        self.assertIsNone(r.trusted_project(fake))
+        config.write_text(trust + f'[projects."{wt}"]\ntrust_level="untrusted"\n')
+        self.assertIsNone(r.trusted_project(wt))
+
+        config.write_text(
+            f'[projects."{main}"]\ntrust_level="untrusted"\n'
+            f'[projects."{wt}"]\ntrust_level="trusted"\n'
+        )
+        self.assertIsNone(r.trusted_project(wt))
+
+    def test_partial_catalog_fails_closed(self) -> None:
+        path = self.project_skill()
+        self.mark_project(path)
+        with (
+            patch.object(r, "catalog", self.actual_catalog),
+            patch.object(subprocess, "Popen") as proc,
+        ):
+            proc.return_value.__enter__.return_value.stdout = iter(
+                [
+                    json.dumps({"id": 1, "result": {}}),
+                    json.dumps(
+                        {
+                            "id": 2,
+                            "result": {
+                                "data": [
+                                    {"skills": [], "errors": [{"message": "PRIVATE"}]}
+                                ]
+                            },
+                        }
+                    ),
+                ]
+            )
+            result = self.recover()
+        self.assertNotIn("DEMO-ORIGINAL", result)
+        self.assertNotIn("PRIVATE", result)
+        self.assertIn("unavailable", result)
+
+    def catalog_response(self, error_path: str) -> str:
+        data = {
+            "skills": self.rows,
+            "errors": [{"path": error_path, "message": "PRIVATE"}],
+        }
+        with (
+            patch.object(r, "catalog", self.actual_catalog),
+            patch.object(subprocess, "Popen") as proc,
+        ):
+            proc.return_value.__enter__.return_value.stdout = iter(
+                [
+                    json.dumps({"id": 1, "result": {}}),
+                    json.dumps({"id": 2, "result": {"data": [data]}}),
+                ]
+            )
+            return self.recover()
+
+    def test_partial_catalog_keeps_verified_skills(self) -> None:
+        self.select(self.file)
+        self.mark_project(self.project_skill())
+        self.tool_call("pending", "in_progress")
+        self.emit("compacted")
+        result = self.catalog_response("/PRIVATE/bad/SKILL.md")
+        self.assertIn("начало", result)
+        self.assertNotIn("DEMO-ORIGINAL", result)
+        self.assertIn("Codex could not load one or more SKILL.md files", result)
+        self.assertIn("incomplete catalog", result)
+        self.assertNotIn("PRIVATE", result)
+        self.assertIn("pending in_progress", result)
+        self.assertLessEqual(len(result.encode()), r.LIMIT)
+        self.emit_hook(result)
+        self.event["source"] = "resume"
+        self.assertNotIn(r.FOCUS_HEADER, self.recover())
+        self.emit("compacted")
+        self.assertIn("DEMO-ORIGINAL", self.recover())
+
+    def test_catalog_file_errors_do_not_bypass_exclusions(self) -> None:
+        self.select(self.file)
+        self.assertNotIn("начало", self.catalog_response(str(self.file)))
+        self.assertNotIn("начало", self.catalog_response("/PRIVATE/config.toml"))
+        self.rows[0]["enabled"] = False
+        self.assertNotIn("начало", self.catalog_response("/bad/SKILL.md"))
+        self.rows[0]["enabled"] = True
+        self.file.write_text("CHANGED")
+        self.assertNotIn("CHANGED", self.catalog_response("/bad/SKILL.md"))
+
+    def test_disabled_by_codex_command_line(self) -> None:
+        self.select(self.file)
+        for key, val in (("name", "abc:long"), ("path", str(self.file))):
+            args = [
+                "codex",
+                "resume",
+                "-c",
+                f'skills.config=[{{{key}="{val}",enabled=false}}]',
+            ]
+            with patch.object(r, "codex_args", return_value=args, create=True):
+                self.assertNotIn("начало", self.recover())
+
+    def test_space_in_skill_name(self) -> None:
+        path = self.add("Project Brief", "BRIEF-BODY")
+        self.select(path, "Project Brief")
+        self.assertIn("BRIEF-BODY", self.recover())
+        args = ["done", "Project Brief"]
+        self.emit_command(marker_command(*args), r.receipt(args))
+        self.assertNotIn("BRIEF-BODY", self.recover())
+
+    def test_project_front_matter_requires_balanced_quotes(self) -> None:
+        path = self.project_skill()
+        for line in ("name: demo'", "name:demo", 'name: "demo'):
+            path.write_text(f"---\n{line}\n---\nMALFORMED\n")
+            self.mark_project(path)
+            self.assertNotIn("MALFORMED", self.recover())
+
+    def test_anchor_with_parentheses_consumes_title(self) -> None:
+        for anchor in ("part(1)", "a(b(c))"):
+            text = f'[rule](references/a.md#{anchor} "See `references/b.md`") [two](references/c.md)'
+            self.assertEqual(
+                list(r.reference_names(text)), ["references/a.md", "references/c.md"]
+            )
+
+    def test_partial_user_and_interrupted_event(self) -> None:
+        self.select(self.file)
+        with self.log.open("ab") as stream:
+            stream.write(
+                b'{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"<skill>'
+            )
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertIn("could not be verified", result)
+        with self.log.open("ab") as stream:
+            stream.write(
+                b'\n{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution"\n'
+            )
+        self.tool_call("later", "call_later")
+        result = self.recover()
+        self.assertIn("later call_later", result)
+        self.assertIn("could not be verified", result)
+
+    def test_large_log_keeps_offsets_and_non_image_output(self) -> None:
+        self.tool_call("exec", "call_a", custom=True)
+        head = '{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_a","output":[{"type":"input_image","image_url":"data:image/png;base64,'
+        with self.log.open("ab") as stream:
+            stream.write(
+                head.encode()
+                + b"A" * 66000
+                + b'"},'
+                + json.dumps(self.running_process(222)[0]).encode()
+                + b"]}}\n"
+            )
+        end = self.log.stat().st_size
+        self.tool_call("other", "call_later")
+        with self.log.open("rb") as stream:
+            lines = list(r.fast_lines(stream, end))
+        self.assertEqual(len(lines), 3)
+        pos, line = lines[-1]
+        self.assertEqual(pos, end)
+        self.assertLess(len(line), 1024)
+        self.assertEqual(
+            list(r.process_hints(json.loads(line)["payload"]["output"])), ["222"]
+        )
+
+    def test_missing_code_mode_response_without_item_started(self) -> None:
+        self.tool_call("exec", "call_pending", custom=True)
+        self.assertIn("exec call_pending unresolved L2", self.recover())
+        self.tool_output("call_pending", "done", custom=True)
+        self.assertIn("exec call_pending returned L3", self.recover())
+        self.assertNotIn("call_pending unresolved", self.recover())
+
+    def test_chained_use_and_extra_receipt(self) -> None:
+        a = ["use", "abc:long", str(self.file)]
+        b = ["use", "beta", str(self.add("beta", "BETA-BODY"))]
+        cmd = marker_command(*a) + " && " + marker_command(*b)
+        output = r.receipt(a) + "\n" + r.receipt(b)
+        self.emit_command(cmd, output + "\n" + r.receipt(b))
+        self.assertNotIn("начало", self.recover())
+        self.emit_command(cmd, output)
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertIn("BETA-BODY", result)
+
+    def test_marker_with_empty_malformed_cmd(self) -> None:
+        self.select(self.file)
+        for cmd in ([], {}, True, 123, ["restore.py"]):
+            self.emit(
+                "response_item",
+                type="function_call",
+                name="exec_command",
+                call_id="m",
+                arguments=json.dumps({"cmd": cmd, "note": "restore.py"}),
+            )
+            self.tool_output("m", "ok")
+            self.assertIn("начало", self.recover())
+
+    def test_archive_missing_decoder_reports_unavailable(self) -> None:
+        with patch.object(r, "history", side_effect=ImportError("decoder")):
+            self.assertIn("Skill recovery unavailable", self.recover())
+
+    def test_late_command_event_does_not_reapply_use(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args) + " && sleep 10"
+        proof = r.receipt(args)
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="exec_command",
+            call_id="first",
+            arguments=json.dumps({"cmd": cmd}),
+        )
+        self.tool_output("first", proof)
+        self.assertIn("начало", self.recover())
+        self.emit_command(
+            marker_command("done", "abc:long"), r.receipt(["done", "abc:long"])
+        )
+        self.emit_command(cmd, proof)
+        self.assertNotIn("начало", self.recover())
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="exec_command",
+            call_id="next",
+            arguments=json.dumps({"cmd": cmd}),
+        )
+        self.emit_command(cmd, proof)
+        self.tool_output("next", proof)
+        self.assertIn("начало", self.recover())
+
+    def test_delayed_process_does_not_hide_different_activation(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="one",
+            input=f"text(await tools.exec_command({{cmd:{json.dumps(cmd)}}}))",
+        )
+        self.tool_output("one", self.running_process(52, proof), custom=True)
+        done = marker_command("done", "abc:long")
+        self.emit_command(done, r.receipt(["done", "abc:long"]))
+        self.emit_command(cmd, proof)
+        self.assertIn("начало", self.recover())
+        self.emit_command(done, r.receipt(["done", "abc:long"]))
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-late",
+                "process_id": "52",
+                "command": ["bash", "-c", cmd],
+                "status": "completed",
+                "exit_code": 0,
+                "aggregated_output": proof,
+            },
+        )
+        self.assertNotIn("начало", self.recover())
+
+    def test_nonzero_marker_receipts(self) -> None:
+        args = ["done", "abc:long"]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        for output in (
+            "Process exited with code 1\nOutput:\n" + proof,
+            json.dumps({"exit_code": 1, "output": proof}),
+            [
+                {
+                    "type": "input_text",
+                    "text": json.dumps({"exit_code": 1, "output": proof}),
+                }
+            ],
+        ):
+            with self.subTest(output=output):
+                self.select(self.file)
+                self.emit(
+                    "response_item",
+                    type="function_call",
+                    name="exec_command",
+                    call_id="fail",
+                    arguments=json.dumps({"cmd": cmd}),
+                )
+                self.tool_output("fail", output)
+                result = self.recover()
+                self.assertIn("начало", result)
+                self.assertIn("could not be verified", result)
+
+    def test_multiline_markers(self) -> None:
+        first = ["done", "abc:long"]
+        second = ["use", "beta", str(self.add("beta", "BETA-BODY"))]
+        for sep in (
+            "\n",
+            " && " + chr(92) + "\n",
+            " &&\n",
+            " # user's first command\n",
+            " # comment " + chr(92) + "\n",
+            ";# comment " + chr(92) + "\n",
+            "&&# comment " + chr(92) + "\n",
+        ):
+            cmd = marker_command(*first) + sep + marker_command(*second)
+            with self.subTest(sep=sep):
+                self.select(self.file)
+                self.assertEqual(r.marker_commands(cmd), [first, second])
+                self.emit_command(cmd, r.receipt(first) + "\n" + r.receipt(second))
+                result = self.recover()
+                self.assertNotIn("начало", result)
+                self.assertIn("BETA-BODY", result)
+
+    def test_fork_after_parent_revert_ignores_parent_records(self) -> None:
+        ident = str(UUID(int=21))
+        parent = self.log.parent / f"rollout-parent-{ident}.jsonl"
+        self.log.write_bytes(b"")
+        self.emit("session_meta", id="parent")
+        self.select(self.file)
+        self.tool_call("parent_only", "call_parent")
+        self.log.rename(parent)
+        self.emit(
+            "session_meta",
+            id="test",
+            forked_from_id="parent",
+            history_base={"thread_id": ident, "end_byte_offset": parent.stat().st_size},
+        )
+        self.select(self.add("child", "CHILD-BODY"), "child")
+        self.tool_call("child_only", "call_child")
+        result = self.recover()
+        self.assertIn("CHILD-BODY", result)
+        self.assertNotIn("начало", result)
+        self.assertIn("child_only", result)
+        self.assertNotIn("parent_only", result)
+
+    def test_cli_rule_precedence_and_normalization(self) -> None:
+        self.select(self.file)
+        name = 'name="abc:long"'
+        path = 'path="' + str(self.file).replace("/SKILL.md", "/./SKILL.md") + '"'
+        for entries, enabled in [
+            (['name=" abc:long ",enabled=false'], False),
+            ([path + ",enabled=false"], False),
+            ([name + ",enabled=false", name + ",enabled=true"], True),
+            ([path + ",enabled=false", name + ",enabled=true"], True),
+            ([name + ",enabled=false", path + ",enabled=true"], True),
+            ([name + ",enabled=true", path + ",enabled=false"], False),
+        ]:
+            raw = "skills.config=[" + ",".join("{" + row + "}" for row in entries) + "]"
+            with (
+                self.subTest(entries=entries),
+                patch.object(r, "codex_args", return_value=["codex", "--config", raw]),
+            ):
+                self.assertEqual("начало" in self.recover(), enabled)
+
+    def test_catalog_receives_only_skill_overrides(self) -> None:
+        flag = 'skills.config=[{name="demo",enabled=true}]'
+        with (
+            patch.object(
+                r, "codex_args", return_value=["codex", "-c", "other=123", "-c", flag]
+            ),
+            patch.object(subprocess, "Popen") as proc,
+        ):
+            proc.return_value.__enter__.return_value.stdout = iter(
+                [
+                    json.dumps({"id": 1, "result": {}}),
+                    json.dumps(
+                        {"id": 2, "result": {"data": [{"skills": [], "errors": []}]}}
+                    ),
+                ]
+            )
+            self.actual_catalog(str(self.home))
+            argv = proc.call_args.args[0]
+            self.assertIn(flag, argv)
+            self.assertNotIn("other=123", argv)
+
+    def test_truncated_nested_json_and_newline(self) -> None:
+        self.select(self.file)
+        initial = self.log.read_bytes()
+        complete = json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "CommandExecution", "id": "exec-1"},
+                },
+            }
+        ).encode()
+        for tail in (
+            complete[:-1],
+            complete[:-2] + b"\n",
+            complete[:-1] + b"\n",
+            b'{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"<skill>\n',
+        ):
+            with self.subTest(tail=tail):
+                self.log.write_bytes(initial + tail)
+                out = self.recover()
+                self.assertIn("начало", out)
+                self.assertIn("could not be verified", out)
+                self.log.write_bytes(initial + tail.rstrip() + b"\n")
+                self.tool_call("later", "keep")
+                self.assertIn("later keep", self.recover())
+        self.log.write_bytes(
+            initial
+            + b'{"type":"event_msg","payload":{"type":"item_completed",broken}}\n'
+        )
+        self.assertIn("Skill recovery unavailable", self.recover())
+
+    def background_marker(self, cmd: str, proof: str, *, text: bool = False) -> None:
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="exec_command",
+            call_id="bg",
+            arguments=json.dumps({"cmd": cmd}),
+        )
+        if text:
+            self.tool_output(
+                "bg", "Process running with session ID 52\nOutput:\n" + proof
+            )
+        else:
+            self.tool_output("bg", self.running_process(52, proof))
+
+    def finish_marker(self, cmd: str, proof: str, code: int = 0) -> None:
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            item={
+                "type": "CommandExecution",
+                "id": "exec-bg",
+                "process_id": "52",
+                "command": ["bash", "-c", cmd],
+                "status": "failed" if code else "completed",
+                "exit_code": code,
+                "aggregated_output": proof,
+            },
+        )
+
+    def test_late_chain_only_applies_new_receipt(self) -> None:
+        first = ["use", "abc:long", str(self.file)]
+        second = ["use", "beta", str(self.add("beta", "BETA-BODY"))]
+        cmd = marker_command(*first) + " && " + marker_command(*second)
+        self.background_marker(cmd, r.receipt(first))
+        self.assertIn("начало", self.recover())
+        self.emit_command(
+            marker_command("done", "abc:long"), r.receipt(["done", "abc:long"])
+        )
+        self.finish_marker(cmd, r.receipt(first) + "\n" + r.receipt(second))
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("BETA-BODY", result)
+        self.assertNotIn("could not be verified", result)
+
+    def test_failed_late_use_is_retracted(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args) + " && sleep 5 && false"
+        self.background_marker(cmd, r.receipt(args))
+        self.assertIn("начало", self.recover())
+        self.finish_marker(cmd, r.receipt(args), 1)
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("could not be verified", result)
+
+    def test_late_failure_without_receipts_retracts_early_use(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        self.background_marker(cmd, r.receipt(args))
+        self.assertIn("начало", self.recover())
+        self.finish_marker(cmd, "", 1)
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("could not be verified", result)
+
+    def test_failed_late_done_preserves_previous_state_and_rollback(self) -> None:
+        self.select(self.file)
+        args = ["done", "abc:long"]
+        cmd = marker_command(*args) + " && sleep 5 && false"
+        self.background_marker(cmd, r.receipt(args))
+        self.assertNotIn("начало", self.recover())
+        self.select(self.file, kind="user.text")
+        self.finish_marker(cmd, r.receipt(args), 1)
+        self.assertIn("начало", self.recover())
+        self.emit("event_msg", type="thread_rolled_back", num_turns=1)
+        self.assertNotIn("начало", self.recover())
+        self.finish_marker(cmd, r.receipt(args), 1)
+        self.assertIn("начало", self.recover())
+
+    def test_late_failure_keeps_newer_selection(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args) + " && sleep 5 && false"
+        self.background_marker(cmd, r.receipt(args))
+        self.select(self.file)
+        self.finish_marker(cmd, r.receipt(args), 1)
+        self.assertIn("начало", self.recover())
+
+    def test_late_text_session_survives_new_turn(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args) + " && sleep 10"
+        self.background_marker(cmd, r.receipt(args), text=True)
+        self.assertIn("начало", self.recover())
+        self.emit_command(
+            marker_command("done", "abc:long"), r.receipt(["done", "abc:long"])
+        )
+        self.select(self.file, kind="user.text")
+        self.finish_marker(cmd, r.receipt(args))
+        self.assertNotIn("начало", self.recover())
+
+    def test_incomplete_character_before_newline(self) -> None:
+        self.select(self.file)
+        original = self.log.read_bytes()
+        for tail in (b"\xd0", b"\xe2\x82", b"\\", b"\\u04", b"\\u0401"):
+            with self.subTest(tail=tail):
+                self.log.write_bytes(
+                    original
+                    + b'{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"'
+                    + tail
+                    + b"\n"
+                )
+                self.tool_call("next", "call_later")
+                result = self.recover()
+                self.assertIn("начало", result)
+                self.assertIn("could not be verified", result)
+                self.assertIn("next call_later", result)
+
+    def test_late_failure_without_pid_survives_user_message(self) -> None:
+        self.select(self.file)
+        args = ["done", "abc:long"]
+        cmd = marker_command(*args) + " && sleep 2 && false"
+        proof = r.receipt(args)
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="x",
+            input=f"text((await tools.exec_command({{cmd:{json.dumps(cmd)}}})).output)",
+        )
+        self.tool_output("x", [{"type": "input_text", "text": proof}], custom=True)
+        self.assertNotIn("начало", self.recover())
+        self.select(self.file, kind="user.text")
+        self.select(self.add("beta", "BETA-BODY"), "beta")
+        self.finish_marker(cmd, proof, 1)
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertIn("BETA-BODY", result)
+        self.assertIn("could not be verified", result)
+
+    def test_anonymous_receipt_does_not_mask_later_indirect_activation(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.emit("event_msg", type="task_started", turn_id="original")
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="first",
+            input=f"text((await tools.exec_command({{cmd:{json.dumps(cmd)}}})).output)",
+        )
+        self.tool_output("first", [{"type": "input_text", "text": proof}], custom=True)
+        self.assertIn("начало", self.recover())
+        self.emit("event_msg", type="task_started", turn_id="current")
+        self.select(self.file, kind="user.text")
+        self.emit_command(
+            marker_command("done", "abc:long"), r.receipt(["done", "abc:long"])
+        )
+        self.assertNotIn("начало", self.recover())
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="second",
+            input='text(await tools.exec_command({cmd:load("use")}))',
+        )
+        item = {
+            "type": "CommandExecution",
+            "id": "exec-new",
+            "process_id": "99",
+            "command": ["bash", "-lc", cmd],
+            "status": "completed",
+            "exit_code": 0,
+            "aggregated_output": proof,
+        }
+        before = self.log.read_bytes()
+        self.emit("event_msg", type="item_completed", turn_id="current", item=item)
+        self.tool_output("second", proof, custom=True)
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertNotIn("could not be verified", result)
+        self.log.write_bytes(before)
+        self.emit("event_msg", type="item_completed", turn_id="original", item=item)
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("could not be verified", result)
+        self.log.write_bytes(before)
+        self.emit("event_msg", type="item_completed", item=item)
+        self.assertIn("could not be verified", self.recover())
+
+    def test_same_turn_indirect_repeat_warns_when_pid_unknown(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.emit("event_msg", type="task_started", turn_id="same")
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="exec_command",
+            call_id="first",
+            arguments=json.dumps({"cmd": cmd}),
+        )
+        self.tool_output("first", proof)
+        self.emit_command(
+            marker_command("done", "abc:long"), r.receipt(["done", "abc:long"])
+        )
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="second",
+            input='text(await tools.exec_command({cmd:load("use")}))',
+        )
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            turn_id="same",
+            item={
+                "type": "CommandExecution",
+                "command": ["bash", "-c", cmd],
+                "process_id": "99",
+                "exit_code": 0,
+                "status": "completed",
+                "aggregated_output": proof,
+            },
+        )
+        self.tool_output("second", proof, custom=True)
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("could not be verified", result)
+
+    def test_late_event_does_not_consume_pending_call_in_another_turn(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        initial = self.log.read_bytes()
+        for turn_id, pid_known in (("old", False), ("", True), ("", False)):
+            with self.subTest(turn_id=turn_id, pid_known=pid_known):
+                self.log.write_bytes(initial)
+                for ident in ("old", "current"):
+                    self.emit("event_msg", type="task_started", turn_id=ident)
+                    self.emit(
+                        "response_item",
+                        type="function_call",
+                        name="exec_command",
+                        call_id=ident,
+                        arguments=json.dumps({"cmd": cmd}),
+                    )
+                    if ident == "old":
+                        self.tool_output(
+                            ident,
+                            self.running_process(52, proof) if pid_known else proof,
+                        )
+                        self.emit_command(
+                            marker_command("done", "abc:long"),
+                            r.receipt(["done", "abc:long"]),
+                        )
+                self.emit(
+                    "event_msg",
+                    type="item_completed",
+                    turn_id=turn_id,
+                    item={
+                        "type": "CommandExecution",
+                        "command": ["bash", "-c", cmd],
+                        "process_id": "52",
+                        "exit_code": 0,
+                        "status": "completed",
+                        "aggregated_output": proof,
+                    },
+                )
+                self.assertNotIn("начало", self.recover())
+                self.tool_output("current", proof)
+                result = self.recover()
+                self.assertIn("начало", result)
+                self.assertEqual("could not be verified" in result, not pid_known)
+
+    def test_unrecognized_command_with_receipt_only_warns(self) -> None:
+        self.select(self.file)
+        args = ["done", "abc:long"]
+        base = marker_command(*args)
+        proof = r.receipt(args)
+        initial = self.log.read_bytes()
+        for cmd in (
+            "cd . && " + base,
+            "env " + base,
+            base + " || true",
+            base + " 2>/dev/null",
+        ):
+            for source in ("event", "tool", "custom"):
+                with self.subTest(cmd=cmd, source=source):
+                    self.log.write_bytes(initial)
+                    if source == "event":
+                        self.emit_command(cmd, proof)
+                    else:
+                        if source == "tool":
+                            self.emit(
+                                "response_item",
+                                type="function_call",
+                                name="exec_command",
+                                call_id="x",
+                                arguments=json.dumps({"cmd": cmd}),
+                            )
+                        else:
+                            self.emit(
+                                "response_item",
+                                type="custom_tool_call",
+                                name="exec",
+                                call_id="x",
+                                input=f"text(await tools.exec_command({{cmd:{json.dumps(cmd)}}}))",
+                            )
+                        self.tool_output("x", proof, custom=source == "custom")
+                    result = self.recover()
+                    self.assertIn("начало", result)
+                    self.assertIn("could not be verified", result)
+                    self.assertNotIn(proof, result)
+        self.log.write_bytes(initial)
+        self.emit_command("env " + base, "no output")
+        self.emit_command("echo example", proof)
+        self.assertNotIn("could not be verified", self.recover())
+
+    def test_variable_command_without_execution_evidence_warns(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        command = json.dumps("cd . && " + marker_command(*args))
+        for source in (
+            f"const cmd = {command}; text(await tools.exec_command({{cmd}}))",
+            f"text('start'); text(await tools.exec_command({{cmd:{command}}}))",
+        ):
+            with self.subTest(source=source):
+                before = self.log.read_bytes()
+                self.emit(
+                    "response_item",
+                    type="custom_tool_call",
+                    name="exec",
+                    call_id="v",
+                    input=source,
+                )
+                self.tool_output("v", r.receipt(args), custom=True)
+                result = self.recover()
+                self.assertNotIn("начало", result)
+                self.assertIn("could not be verified", result)
+                self.log.write_bytes(before)
+
+    def test_wait_receipt_tracks_its_original_wrapper(self) -> None:
+        args = ["done", "abc:long"]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.select(self.file)
+        initial = self.log.read_bytes()
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                self.log.write_bytes(initial)
+                raw = cmd if confirmed else "cd . && " + cmd
+                self.emit(
+                    "response_item",
+                    type="custom_tool_call",
+                    name="exec",
+                    call_id="v",
+                    input=f"const cmd={json.dumps(raw)};text(await tools.exec_command({{cmd}}))",
+                )
+                self.tool_output("v", "Script running with cell ID 7\n", custom=True)
+                if confirmed:
+                    self.emit_command(cmd, proof)
+                for cell, output in (
+                    ("7", "Script running with cell ID 8\n"),
+                    ("8", proof),
+                ):
+                    self.emit(
+                        "response_item",
+                        type="function_call",
+                        name="wait",
+                        call_id="w" + cell,
+                        arguments=json.dumps({"cell_id": cell}),
+                    )
+                    self.tool_output("w" + cell, output)
+                result = self.recover()
+                self.assertEqual("начало" in result, not confirmed)
+                self.assertEqual("could not be verified" in result, not confirmed)
+
+    def test_load_does_not_clear_a_previous_wrapper_warning(self) -> None:
+        args = ["done", "abc:long"]
+        self.select(self.file)
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.emit("event_msg", type="task_started", turn_id="t")
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="first",
+            input=f"const cmd={json.dumps('cd . && ' + cmd)};text(await tools.exec_command({{cmd}}))",
+        )
+        self.tool_output("first", proof, custom=True)
+        self.assertIn("could not be verified", self.recover())
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="second",
+            input='text(await tools.exec_command({cmd:load("done")}))',
+        )
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            turn_id="t",
+            item={
+                "type": "CommandExecution",
+                "command": ["bash", "-lc", cmd],
+                "process_id": "42",
+                "aggregated_output": proof,
+                "exit_code": 0,
+                "status": "completed",
+            },
+        )
+        self.tool_output("second", proof, custom=True)
+        result = self.recover()
+        self.assertNotIn("начало", result)
+        self.assertIn("could not be verified", result)
+
+    def test_later_direct_command_cannot_confirm_another_call(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="variable",
+            input=f"const cmd={json.dumps(cmd)}; text(await tools.exec_command({{cmd}}))",
+        )
+        self.tool_output("variable", proof, custom=True)
+        self.emit(
+            "response_item",
+            type="function_call",
+            name="exec_command",
+            call_id="direct",
+            arguments=json.dumps({"cmd": cmd}),
+        )
+        self.emit_command(cmd, proof)
+        self.tool_output("direct", proof)
+        result = self.recover()
+        self.assertIn("начало", result)
+        self.assertIn("could not be verified", result)
+
+    def test_same_turn_repeated_marker_needs_both_results(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        cmd = marker_command(*args)
+        proof = r.receipt(args)
+        self.emit("event_msg", type="task_started", turn_id="t")
+        initial = self.log.read_bytes()
+        for first in (proof, "Script running with cell ID 7\n"):
+            with self.subTest(has_receipt=first == proof):
+                self.log.write_bytes(initial)
+                for ident, output in (
+                    ("a", first),
+                    ("b", "Script running with cell ID 9\n"),
+                ):
+                    self.emit(
+                        "response_item",
+                        type="custom_tool_call",
+                        name="exec",
+                        call_id=ident,
+                        input=f"text(await tools.exec_command({{cmd:{json.dumps(cmd)}}}))",
+                    )
+                    self.tool_output(ident, output, custom=True)
+                self.assertIn("could not be verified", self.recover())
+                self.emit(
+                    "event_msg",
+                    type="item_completed",
+                    turn_id="t",
+                    item={
+                        "type": "CommandExecution",
+                        "command": ["bash", "-lc", cmd],
+                        "process_id": "42",
+                        "aggregated_output": proof,
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                )
+                self.assertIn("could not be verified", self.recover())
+
+    def test_single_marker_early_result_reconciled_by_completion(self) -> None:
+        args = ["use", "abc:long", str(self.file)]
+        proof = r.receipt(args)
+        cmd = marker_command(*args)
+        self.emit("event_msg", type="task_started", turn_id="t")
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="c1",
+            input=f"text(await tools.exec_command({{cmd:{json.dumps(cmd)}}}))",
+        )
+        initial = self.log.read_bytes()
+        for early, intervening_done in (
+            ("Script completed\nOutput:\n", False),
+            ("Script running with cell ID 7\n", False),
+            (proof, False),
+            ("Script running with cell ID 7\n", True),
+        ):
+            with self.subTest(early=early[:15], intervening_done=intervening_done):
+                self.log.write_bytes(initial)
+                self.tool_output(
+                    "c1", [{"type": "input_text", "text": early}], custom=True
+                )
+                if early != proof:
+                    self.assertIn("could not be verified", self.recover())
+                if intervening_done:
+                    self.emit_command(
+                        marker_command("done", "abc:long"),
+                        r.receipt(["done", "abc:long"]),
+                    )
+                self.emit(
+                    "event_msg",
+                    type="item_completed",
+                    turn_id="t",
+                    item={
+                        "type": "CommandExecution",
+                        "command": ["bash", "-lc", cmd],
+                        "process_id": "42",
+                        "aggregated_output": proof,
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                )
+                result = self.recover()
+                if not intervening_done:
+                    self.assertIn("начало", result)
+                self.assertEqual("could not be verified" in result, intervening_done)
 
     def test_manifest(self) -> None:
         data = json.loads((PLUGIN / "hooks/hooks.json").read_text())

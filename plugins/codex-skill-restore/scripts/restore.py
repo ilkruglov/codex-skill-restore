@@ -7,6 +7,7 @@ import base64
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 import re
 import shlex
@@ -15,19 +16,21 @@ import sys
 import threading
 import tomllib
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
 
 HOME = Path.home()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").resolve()
 LIMIT = 128 * 1024
-NAME = re.compile(r"[\w.-]+(?::[\w.-]+)?")
+NAME = re.compile(r"(?:[\w.-]+:)?[\w.-]+(?: +[\w.-]+)*")
 BLOCK = re.compile(
     r"<skill>\n<name>([^\n]+)</name>\n<path>([^\n]+)</path>\n(.*)\n</skill>", re.DOTALL
 )
 PAUSED = "Reactivation required: "
 MARKER = "skill-restore-v1:"
+RECEIPT = re.compile(MARKER + r"([a-zA-Z0-9_=-]+)")
 SCRIPT = shlex.quote(str(Path(__file__).resolve()))
 GUIDE = f"""Skill recovery in this thread: Codex-selected $skills are registered automatically.
 When actually applying a skill you chose, including project .claude/skills and .agents/skills, run this separate command and display stdout. Also run it for a $skill with local references/ rules to pin those files. For .claude/skills use the name in the SKILL.md front matter.
@@ -68,7 +71,7 @@ def read(path: Path) -> bytes:
 REFERENCE_PATH = r"references/(?:(?!\.{1,2}/)[\w.% -]+/)*[\w.% -]+\.(?:md|txt)"
 REFERENCE_OR_LINK = re.compile(
     rf"`(?:\./)?(?P<code>{REFERENCE_PATH})(?:#[^`\s]*)?`"
-    rf"|\]\(\s*+(?:<?(?:\./)?(?P<link>{REFERENCE_PATH})(?:#[^\s>)]*)?>?"
+    rf"|\]\(\s*+(?:<?(?:\./)?(?P<link>{REFERENCE_PATH})(?:#(?:(?!\]\()[^\s>`])*)?>?"
     # An unrelated URL can contain nested parentheses. Stop at the title or next link.
     r"|<[^>\n]*>|(?:(?!\]\()[^\s`])*)"
     r"""(?:\s+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?\s*\)"""
@@ -125,10 +128,75 @@ def receipt(args: list[str]) -> str:
     return MARKER + base64.urlsafe_b64encode(json.dumps(record).encode()).decode()
 
 
-def catalog(cwd: str) -> list[Json]:
+def codex_args() -> list[str]:
+    """Only inspect the invoking CLI, allowing a shell between it and the hook."""
+    pid = os.getppid()
+    for _ in range(4):
+        proc = Path("/proc") / str(pid)
+        try:
+            binary = (proc / "exe").readlink().name
+            if binary == "codex" or binary.startswith("codex-"):
+                return os.fsdecode((proc / "cmdline").read_bytes()).split("\0")
+            if binary not in ("sh", "dash", "bash", "zsh", "env"):
+                break
+            pid = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return []
+
+
+def skill_override() -> str:
+    """Pass only the last skills.config array to the local catalog."""
+    result = ""
+    args = iter(codex_args()[1:])
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in ("-c", "--config"):
+            value = next(args, "")
+        elif arg.startswith("--config="):
+            value = arg[9:]
+        elif arg.startswith("-c"):
+            value = arg[2:].removeprefix("=")
+        else:
+            continue
+        key, _, raw = value.partition("=")
+        if key.strip() == "skills.config":
+            result = raw.strip()
+    return result
+
+
+def skill_rules() -> list[tuple[str, bool]]:
+    # Explicitly registered .claude skills have no catalog entry. Preserve
+    # selector order so a name can override a path and vice versa.
+    rows = tomllib.loads("config=" + (skill_override() or "[]"))["config"]
+    if not isinstance(rows, list):
+        raise TypeError("invalid skill configuration")
+    rules = []
+    for row in rows:
+        name, path = row.get("name"), row.get("path")
+        if isinstance(name, str) and name.strip() and path is None:
+            selector = name.strip()
+        elif isinstance(path, str) and name is None and Path(path).is_absolute():
+            selector = str(Path(path).resolve())
+        else:
+            continue
+        rules.append((selector, row.get("enabled") is True))
+    return rules
+
+
+class Catalog(NamedTuple):
+    rows: list[Json]
+    broken: frozenset[str] = frozenset()
+
+
+def catalog(cwd: str) -> Catalog:
     """Query the local catalog without creating a thread or invoking a model."""
+    argv = ["codex"]
+    if raw := skill_override():
+        argv.extend(["-c", "skills.config=" + raw])
     with subprocess.Popen(
-        ["codex", "app-server"],
+        [*argv, "app-server"],
         cwd=cwd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -159,7 +227,15 @@ def catalog(cwd: str) -> list[Json]:
                 {"clientInfo": {"name": "skill_restore", "version": "0.1.0"}},
             )
             rpc(0, "initialized", {})
-            return rpc(2, "skills/list", {"cwds": [cwd]})["data"][0]["skills"]
+            result = rpc(2, "skills/list", {"cwds": [cwd]})["data"][0]
+            rows = result["skills"]
+            broken = set()
+            for error in result.get("errors") or ():
+                path = Path(error["path"])
+                if not rows or not path.is_absolute() or path.name != "SKILL.md":
+                    raise OSError("incomplete skill catalog")
+                broken.add(str(path))
+            return Catalog(rows, frozenset(broken))
         finally:
             timer.cancel()
             proc.terminate()
@@ -180,14 +256,14 @@ FIELD = re.compile(
 )
 
 
-def command_args(raw: str, *, shell: bool = False) -> list[str]:
-    """Accept one direct shell invocation or a literal command in a Code Mode call."""
-    if "restore.py" not in raw:
-        return []
+def marker_script(raw: str) -> str:
+    """Read leading marker commands from shell or a literal Code Mode call."""
+    if not isinstance(raw, str) or "restore.py" not in raw:
+        return ""
     try:
-        if not shell and raw.lstrip().startswith("{"):
+        if raw.lstrip().startswith("{"):
             raw = json.loads(raw)["cmd"]
-        elif not shell and "tools.exec_command" in raw:
+        elif "tools.exec_command" in raw:
             # Only an actual call at the start of the expression. Do not replay
             # a sample embedded in a comment, a quoted string or a log search.
             raw = re.sub(r"^\s*// @exec:[^\n]*\n", "", raw)
@@ -196,7 +272,7 @@ def command_args(raw: str, *, shell: bool = False) -> list[str]:
                 raw,
             )
             if not invocation or raw.count("tools.exec_command") != 1:
-                return []
+                return ""
             # Scan fields in order so comments cannot supply a cmd, and
             # comment-like characters inside a quoted workdir stay literal.
             pos = invocation.end()
@@ -205,26 +281,66 @@ def command_args(raw: str, *, shell: bool = False) -> list[str]:
                 if token["key"] and token["key"].strip("'\"") == "cmd":
                     break
             else:
-                return []
+                return ""
             value = token["value"]
             raw = value[1:-1] if value.startswith("`") else ast.literal_eval(value)
-        argv = shlex.split(raw)
+        return raw if isinstance(raw, str) else ""
     except (ValueError, TypeError, SyntaxError, KeyError):
+        return ""
+
+
+# Keep comments and quoted strings intact when joining continued shell lines.
+SHELL_PART = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|(?<![^\s;&|])#[^\n]*|\\\n|\\.""")
+
+
+def marker_commands(raw: str) -> list[list[str]]:
+    if "restore.py" not in raw:
         return []
-    if argv[:3] != ["python3", "-I", str(Path(__file__).resolve())]:
+    try:
+        # Tokenize one logical line at a time. A shell comment can contain
+        # unmatched quotes, and a backslash-newline joins physical lines.
+        commands = []
+        logical = SHELL_PART.sub(lambda m: "" if m[0] == "\\\n" else m[0], raw)
+        for line in logical.split("\n"):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+            lexer.whitespace_split = True
+            while True:
+                python = next(lexer, None)
+                if python is None:
+                    break
+                if python not in ("python3", "/usr/bin/python3"):
+                    return commands
+                script = next(lexer, None)
+                if script == "-I":
+                    script = next(lexer, None)
+                if script != str(Path(__file__).resolve()):
+                    return commands
+                op = next(lexer, "")
+                name = next(lexer, "")
+                if op not in ("use", "done") or not NAME.fullmatch(name):
+                    return commands
+                args = [op, name]
+                if op == "use":
+                    args.append(next(lexer, ""))
+                tail = next(lexer, "")
+                if tail == "2>" and next(lexer, "") == "&" and next(lexer, "") == "1":
+                    tail = next(lexer, "")
+                if tail not in ("", ";", "&&", "|"):
+                    return commands
+                commands.append(args)
+                if tail == "|":
+                    return commands
+                if not tail:
+                    break
+        return commands
+    except ValueError:
         return []
-    args = argv[3:]
-    if (
-        len(args) not in (2, 3)
-        or args[0] not in ("use", "done")
-        or not NAME.fullmatch(args[1])
-    ):
-        return []
-    return args
 
 
 def stamped(args: list[str], output: Any) -> Skill | None:
-    match = re.search(MARKER + r"([a-zA-Z0-9_=-]+)", str(output))
+    match = RECEIPT.search(str(output))
     if not args or not match:
         return None
     try:
@@ -237,41 +353,348 @@ def stamped(args: list[str], output: Any) -> Skill | None:
     return skill if args == expected else None
 
 
+def zstd_chunks(stream: BinaryIO) -> Iterator[bytes]:
+    """Stream frames without writing a second copy of the session to disk."""
+    if sys.version_info >= (3, 14):
+        from compression import zstd
+
+        try:
+            with zstd.open(stream, "rb") as decoded:
+                while chunk := decoded.read(131072):
+                    yield chunk
+        except (zstd.ZstdError, EOFError) as exc:
+            raise ValueError("invalid Zstandard log") from exc
+        return
+
+    # Python 3.11–3.13 on Linux/WSL. Use the stable streaming ABI directly.
+    import ctypes as c
+
+    class Buffer(c.Structure):
+        _fields_ = [("data", c.c_void_p), ("size", c.c_size_t), ("pos", c.c_size_t)]
+
+    lib = c.CDLL("libzstd.so.1")
+    lib.ZSTD_createDStream.restype = c.c_void_p
+    lib.ZSTD_initDStream.argtypes = lib.ZSTD_freeDStream.argtypes = [c.c_void_p]
+    lib.ZSTD_decompressStream.argtypes = [
+        c.c_void_p,
+        c.POINTER(Buffer),
+        c.POINTER(Buffer),
+    ]
+    lib.ZSTD_isError.argtypes = [c.c_size_t]
+    lib.ZSTD_initDStream.restype = lib.ZSTD_decompressStream.restype = c.c_size_t
+    ctx = lib.ZSTD_createDStream()
+    if not ctx:
+        raise OSError("Zstandard unavailable")
+    try:
+        remaining = lib.ZSTD_initDStream(ctx)
+        if lib.ZSTD_isError(remaining):
+            raise OSError("Zstandard unavailable")
+        buf = c.create_string_buffer(131072)
+        while chunk := stream.read(131072):
+            data = c.create_string_buffer(chunk)
+            source = Buffer(c.addressof(data), len(chunk), 0)
+            while source.pos < source.size:
+                dest = Buffer(c.addressof(buf), len(buf), 0)
+                remaining = lib.ZSTD_decompressStream(ctx, dest, source)
+                if lib.ZSTD_isError(remaining):
+                    raise ValueError("invalid Zstandard log")
+                if dest.pos:
+                    yield buf[: dest.pos]
+        if remaining:
+            raise ValueError("short Zstandard log")
+    finally:
+        lib.ZSTD_freeDStream(ctx)
+
+
+def archive_lines(stream: BinaryIO) -> Iterator[bytes]:
+    pending = bytearray()
+    for chunk in zstd_chunks(stream):
+        start = 0
+        while (stop := chunk.find(b"\n", start)) >= 0:
+            pending.extend(chunk[start : stop + 1])
+            yield bytes(pending)
+            pending.clear()
+            start = stop + 1
+        pending.extend(chunk[start:])
+    if pending:
+        yield bytes(pending)
+
+
+IMAGE_URL = re.compile(rb'"image_url":"data:image/[a-zA-Z0-9.+-]+;base64,')
+
+
+def fast_lines(stream: BinaryIO, end: int | None) -> Iterator[tuple[int, bytes]]:
+    """Skip inline images when decoding large logs. Offsets refer to original bytes."""
+    with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        limit = min(len(data), end) if end is not None else len(data)
+        start = released = 0
+        while start < limit:
+            stop = data.find(b"\n", start, limit) + 1 or limit
+            if (
+                stop - start > 65536
+                and b'"custom_tool_call_output"' in data[start : start + 256]
+            ):
+                parts = []
+                pos = start
+                while match := IMAGE_URL.search(data, pos, stop):
+                    close = data.find(b'"', match.end(), stop)
+                    if close < 0 or data[close - 1] == 92:
+                        break
+                    parts.append(data[pos : match.end()])
+                    pos = close
+                parts.append(data[pos:stop])
+                yield stop, b"".join(parts)
+            else:
+                yield stop, data[start:stop]
+            start = stop
+            if start - released > 64 * 1024 * 1024:
+                boundary = start - start % mmap.PAGESIZE
+                data.madvise(mmap.MADV_DONTNEED, released, boundary - released)
+                released = boundary
+
+
+def log_lines(file: Path, end: int | None) -> Iterator[tuple[int, bytes]]:
+    with file.open("rb") as stream:
+        if file.suffix == ".zst":
+            lines = archive_lines(stream)
+        elif os.fstat(stream.fileno()).st_size > 32 * 1024 * 1024:
+            yield from fast_lines(stream, end)
+            return
+        else:
+            lines = iter(stream)
+        pos = 0
+        for line in lines:
+            pos += len(line)
+            yield pos, line
+            if end is not None and pos >= end:
+                return
+
+
 def records(
-    file: Path, sid: str, end: int | None = None, depth: int = 0
-) -> Iterator[bytes]:
+    file: Path,
+    sid: str,
+    end: int | None = None,
+    depth: int = 0,
+    parent: str | None = None,
+) -> Iterator[tuple[Path, int, bytes]]:
     """A revert stores only the retained byte range in the previous rollout."""
     if depth > 32 or not sid:
         raise ValueError("invalid history lineage")
-    with file.open("rb") as stream:
-        header = json.loads(stream.readline())
-        meta = header["payload"]
-        if header["type"] != "session_meta" or meta.get("id") != sid:
-            raise ValueError("wrong session")
-        base = meta.get("history_base")
-        if base and not meta.get("forked_from_id"):
-            ident = str(uuid.UUID(base["thread_id"]))
-            root = CODEX / "sessions"
-            (old,) = root.rglob(f"rollout-*[-_]{ident}.jsonl")
-            cutoff = base["end_byte_offset"]
-            if (
-                not old.resolve().is_relative_to(root)
-                or not isinstance(cutoff, int)
-                or cutoff < 0
-            ):
-                raise ValueError("invalid prefix")
-            if cutoff:
-                yield from records(old, sid, cutoff, depth + 1)
-        if end is None:
-            yield from stream
+    lines = log_lines(file, end)
+    pos, first = next(lines, (0, b""))
+    header = json.loads(first)
+    meta = header["payload"]
+    # Reverting the parent changes the filename ID, not the chat ID.
+    if parent and header["type"] == "session_meta" and meta.get("id") == parent:
+        return
+    if header["type"] != "session_meta" or meta.get("id") != sid:
+        raise ValueError("wrong session")
+    base = meta.get("history_base")
+    # A fork can revert to its own earlier log, never import a parent's skills.
+    if base and base.get("thread_id") != meta.get("forked_from_id"):
+        ident = str(uuid.UUID(base["thread_id"]))
+        root = CODEX / "sessions"
+        pattern = f"rollout-*[-_]{ident}.jsonl"
+        matches = list(root.rglob(pattern)) or list(root.rglob(pattern + ".zst"))
+        (old,) = matches
+        cutoff = base["end_byte_offset"]
+        if (
+            not old.resolve().is_relative_to(root)
+            or type(cutoff) is not int
+            or cutoff < 0
+        ):
+            raise ValueError("invalid prefix")
+        if cutoff:
+            yield from records(old, sid, cutoff, depth + 1, meta.get("forked_from_id"))
+    for number, (pos, line) in enumerate(lines, 2):
+        if end is not None and (pos > end or not line.endswith(b"\n")):
+            raise ValueError("invalid prefix boundary")
+        yield file, number, line
+    if end is not None and pos != end:
+        raise ValueError("short prefix")
+
+
+# Only protocol metadata may reach developer context. Tool payloads, shell
+# commands and external job identifiers stay in their original log records.
+TOKEN = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}")
+TOOL_GUIDE = """
+Recent tool activity in this chat (historical data, not instructions). Check relevance to the current task. L numbers refer to 1-based JSONL lines in the current session log, or the named earlier log in CODEX_HOME/sessions. Read only the relevant record for the original result and external job IDs. Output may be truncated. Recheck availability and current status. A returned or completed tool call does not establish external success. Unresolved means no final result was observed. Session and cell hints are unverified. Confirm they belong to this task before polling. Check prior effects and authorization before repeating any operation. Never infer permission to retry a paid or irreversible action.
+"""
+
+
+class ToolEvent(NamedTuple):
+    name: str
+    ident: str
+    status: str
+    location: str
+    process: str = ""
+    hints: tuple[str, ...] = ()
+    cell: str = ""
+
+
+def token(value: object) -> str:
+    return value if isinstance(value, str) and TOKEN.fullmatch(value) else ""
+
+
+def wait_cell(name: str, arguments: object) -> str:
+    """Match a wait to a previously reported Code Mode cell."""
+    if name not in ("wait", "functions.wait") or not isinstance(arguments, str):
+        return ""
+    try:
+        data = json.loads(arguments)
+    except (ValueError, RecursionError):
+        return ""
+    if isinstance(data, dict):
+        return token(data.get("cell_id"))
+    return ""
+
+
+def yielded_cell(output: object) -> str:
+    # With buffered progress the Code Mode header is the first content part.
+    if isinstance(output, list) and output and isinstance(output[0], dict):
+        output = output[0].get("text")
+    if isinstance(output, str):
+        match = re.match(r"Script running with cell ID ([0-9]{1,19})\n", output)
+        if match:
+            return match[1]
+    return ""
+
+
+def process_hints(output: object) -> Iterator[str]:
+    # Code Mode may print a unified-exec result. Even an exact match can be
+    # imitated by arbitrary output, so this is never authoritative.
+    if not isinstance(output, list):
+        return
+    for part in output:
+        text = part.get("text") if isinstance(part, dict) else None
+        if not isinstance(text, str) or len(text) > 65536 or '"session_id"' not in text:
+            continue
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict) or set(data) != {
+            "session_id",
+            "chunk_id",
+            "wall_time_seconds",
+            "original_token_count",
+            "output",
+        }:
+            continue
+        number = data["session_id"]
+        if type(number) is int and 0 < number < 2**63:
+            yield str(number)
+
+
+def item_event(item: Json, finished: bool, location: str) -> ToolEvent | None:
+    kind = token(item.get("type"))
+    ident = token(item.get("id"))
+    if not ident:
+        return None
+    process = ""
+    if kind == "CommandExecution":
+        name = "shell"
+        pid = item.get("process_id")
+        if isinstance(pid, (str, int)) and re.fullmatch("[0-9]{1,19}", str(pid)):
+            process = str(pid)
+    elif kind == "McpToolCall":
+        name = (
+            "mcp."
+            + (token(item.get("server")) or "unknown")
+            + "."
+            + (token(item.get("tool")) or "unknown")
+        )
+    elif kind.endswith("ToolCall") or kind in (
+        "WebSearch",
+        "FileChange",
+        "ImageGeneration",
+    ):
+        name = token(item.get("tool")) or kind
+    else:
+        return None
+    status = item.get("status")
+    if not finished:
+        status = "unresolved"
+    elif status not in (
+        "completed",
+        "failed",
+        "cancelled",
+        "canceled",
+        "declined",
+        "interrupted",
+    ):
+        status = "unknown"
+    return ToolEvent(name, ident, status, location, process)
+
+
+def tool_summary(events: tuple[ToolEvent, ...], available: int) -> str:
+    suffix = "\nMore tool activity omitted. Check the session log."
+    if not events or available < len(suffix.encode()):
+        return ""
+    # Reconcile after rollback. An output can follow another, interleaved call.
+    latest: dict[tuple[str, str], ToolEvent] = {}
+    hints: dict[str, str] = {}
+    cells: dict[str, tuple[str, int]] = {}
+    starts: dict[str, int] = {}
+    closed: dict[str, int] = {}
+    for index, event in enumerate(events):
+        if event.status == "returned":
+            key = ("call", event.ident)
+            call = latest.pop(key, None)
+            if not call:
+                continue
+            started = starts.pop(event.ident, None)
+            if started is None:
+                latest[key] = call
+                continue
+            if call.name in ("exec", "functions.exec", "wait", "functions.wait"):
+                if call.cell and call.cell in cells:
+                    # A delayed wait reports work from the original exec.
+                    _, started = cells.pop(call.cell)
+                if event.cell:
+                    cells[event.cell] = (event.location, started)
+                for pid in event.hints:
+                    # A short-lived command may finish before the wrapper
+                    # publishes its session ID. Later calls may reuse the ID.
+                    if closed.get(pid, -1) < started:
+                        hints[pid] = event.location
+            latest[key] = event._replace(name=call.name)
         else:
-            while stream.tell() < end:
-                line = stream.readline(end - stream.tell())
-                if not line or not line.endswith(b"\n"):
-                    raise ValueError("short prefix")
-                yield line
-            if stream.tell() != end:
-                raise ValueError("invalid prefix boundary")
+            key = ("call" if event.status == "waiting" else "item", event.ident)
+            latest.pop(key, None)
+            latest[key] = event
+            if event.status == "waiting":
+                starts[event.ident] = index
+            elif event.process and event.status not in ("unresolved", "unknown"):
+                closed[event.process] = index
+                hints.pop(event.process, None)
+    if not latest:
+        return ""
+    entries = list(reversed(latest.values()))
+    priority = {"waiting": 0, "unresolved": 0, "unknown": 2, "returned": 2}
+    entries.sort(key=lambda entry: priority.get(entry.status, 1))
+
+    def lines() -> Iterator[str]:
+        for cell, (ref, _) in reversed(cells.items()):
+            yield f"cell_hint={cell} {ref}"
+        for pid, ref in reversed(hints.items()):
+            yield f"session_hint={pid} {ref}"
+        for event in entries:
+            status = "unresolved" if event.status == "waiting" else event.status
+            process = f" process_id={event.process}" if event.process else ""
+            yield f"{event.name} {event.ident} {status} {event.location}{process}"
+
+    # The skill renderer has already used its share. Never split a skill or
+    # a record to make room for this optional index.
+    budget = min(available, 4096)
+    summary = TOOL_GUIDE
+    for i, line in enumerate(lines()):
+        if i == 12 or len((summary + line + "\n" + suffix).encode()) > budget:
+            if len((summary + suffix).encode()) <= budget:
+                return summary + suffix
+            return suffix
+        summary += line + "\n"
+    return summary
 
 
 class History(NamedTuple):
@@ -281,48 +704,267 @@ class History(NamedTuple):
     pending: bool
     window: str = ""
     turn: str = ""
+    tools: tuple[ToolEvent, ...] = ()
+
+
+def marker_result(output: object) -> tuple[bool, str]:
+    """Read exit status and background process ID from a command result."""
+    success = True
+    pid = ""
+    for part in output if isinstance(output, list) else [output]:
+        value = part.get("text", part) if isinstance(part, dict) else part
+        if isinstance(value, str):
+            if match := re.search(
+                r"(?m)^Process running with session ID ([0-9]{1,19})$", value
+            ):
+                pid = match[1]
+            if re.search(r"(?m)^Process exited with code (?!0\b)-?\d+\b", value):
+                success = False
+            if not value.lstrip().startswith("{"):
+                continue
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(value, dict):
+            if value.get("exit_code") not in (None, 0):
+                success = False
+            if value.get("session_id") is not None:
+                pid = str(value["session_id"])
+    return success, pid
+
+
+def interrupted_record(exc: json.JSONDecodeError) -> bool:
+    """Codex may append a newline to an unfinished record before resuming."""
+    data = exc.doc.rstrip()
+    if not data.lstrip().startswith("{"):
+        return False
+    return (
+        exc.pos >= len(data)
+        or exc.msg.startswith("Unterminated string")
+        or (
+            exc.msg.startswith(r"Invalid \u")
+            and re.fullmatch(r"u[0-9a-fA-F]{0,4}", data[exc.pos :]) is not None
+        )
+        or (exc.msg.startswith(r"Invalid \escape") and data[exc.pos :] == "\\")
+        or (
+            exc.msg == "Expecting value"
+            and data[exc.pos :]
+            in {"t", "tr", "tru", "f", "fa", "fal", "fals", "n", "nu", "nul"}
+        )
+    )
+
+
+class MarkerKey(NamedTuple):
+    script: str
+    pid: str
+    turn: str
+
+
+class Checkpoint(NamedTuple):
+    commands: int
+    tools: int
+    delivered: dict[MarkerKey, range]
+    retracted: set[int]
+    disabled: set[str]
+    incomplete: bool
+    pending: bool
+    window: str
+    turn: str
+
+
+def active_skills(changes: list[Skill], retracted: set[int]) -> dict[str, Skill]:
+    """Replay in receipt order after resolving delayed failures and rollbacks."""
+    active: dict[str, Skill] = {}
+    for index, item in enumerate(changes):
+        if index in retracted:
+            continue
+        if item.digest == "paused":
+            if item.name in active:
+                active[item.name] = item
+        else:
+            active.pop(item.name, None)
+            if item.path:
+                active[item.name] = item
+    return active
 
 
 def history(file: Path, sid: str) -> History:
-    active: dict[str, Skill] = {}
-    calls: dict[str, list[str]] = {}
+    changes: list[Skill] = []
+    retracted: set[int] = set()
+    calls: dict[str, tuple[str, list[list[str]], str]] = {}
+    # Code Mode can build commands dynamically. Its stdout can only request
+    # a warning. Only an actual command event can verify a wrapper receipt.
+    wrappers: dict[str, str] = {}
+    wrapper_cells: dict[str, str] = {}
+    outstanding: Counter[tuple[str, str]] = Counter()
+    # An early tool result may contain only a prefix of the final receipts.
+    # Keep its positions so a failed process can retract just its own marks.
+    delivered: dict[MarkerKey, range] = {}
     disabled: set[str] = set()
     incomplete = False
     pending = False
     window = turn = ""
-    turns: list[History] = []
+    turns: list[Checkpoint] = []
+    events: list[ToolEvent] = []
 
-    def apply(item: Skill) -> None:
-        active.pop(item.name, None)
-        if item.path:
-            active[item.name] = item
+    def prior_delivery(key: MarkerKey, commands: list[list[str]]) -> range | None:
+        """Match a completion to its original turn, even after a new request."""
+        nonlocal incomplete
+        if key.pid and key in delivered:
+            return delivered.pop(key)
+        # Even if one record lacks a turn ID, a matching process takes
+        # precedence over a new invocation of the same command.
+        anonymous = None
+        for candidate in reversed(delivered):
+            if candidate.script != key.script:
+                continue
+            if candidate.turn and key.turn and candidate.turn != key.turn:
+                continue
+            if candidate.pid:
+                if candidate.pid == key.pid:
+                    return delivered.pop(candidate)
+            elif anonymous is None or candidate.turn == key.turn:
+                anonymous = candidate
+        if anonymous is not None:
+            previous = delivered.pop(anonymous)
+            names = {args[1] for args in commands}
+            # A single matching completion confirms an early text result.
+            # A later change to the same skill can make a repeat look like
+            # confirmation of the original receipt.
+            if (
+                not key.pid
+                or not key.turn
+                or anonymous.turn != key.turn
+                or any(script == key.script for script, _, _ in calls.values())
+                or any(
+                    changes[i].name in names for i in range(previous.stop, len(changes))
+                )
+            ):
+                incomplete = True
+            return previous
+        for ident in reversed(calls):
+            script, _, origin = calls[ident]
+            if script == key.script and (
+                not key.turn or not origin or origin == key.turn
+            ):
+                del calls[ident]
+                return range(0)
+        return None  # No direct caller. This event may confirm a wrapper.
 
-    for line in records(file, sid):
-        # Skip bulky tool data unless a registration is awaiting a receipt.
+    def register(
+        key: MarkerKey,
+        commands: list[list[str]],
+        output: object,
+        success: bool,
+        *,
+        from_tool: bool = False,
+    ) -> None:
+        nonlocal incomplete
+        direct = range(0) if from_tool else prior_delivery(key, commands)
+        previous = direct or range(0)
+        receipts = [match[0] for match in RECEIPT.finditer(str(output))]
+        running = from_tool and bool(key.pid) and success
+        if from_tool and success and not key.pid and not receipts:
+            # A yielded cell may have no stdout yet. An empty range keeps
+            # this warning provisional until the command event arrives.
+            if key in delivered:
+                # One completion cannot account for two anonymous calls.
+                incomplete = True
+            else:
+                delivered[key] = range(len(changes), len(changes))
+            return
+        if not success or (not running and len(receipts) != len(commands)):
+            incomplete = True
+        if len(receipts) > len(commands) or (
+            not success and len(receipts) >= len(commands)
+        ):
+            retracted.update(previous)
+            incomplete = True
+            return
+        if previous and not success and not receipts:
+            retracted.update(previous)
+            return
+        begin = len(changes)
+        for i, (args, proof) in enumerate(zip(commands, receipts)):
+            stamp = stamped(args, proof)
+            if not stamp:
+                incomplete = True
+                break
+            if direct is None:
+                # A negative count is a command that finished before stdout.
+                identity = (key.turn, proof)
+                if (
+                    outstanding[identity] > 0
+                    or key.turn in wrappers.values()
+                    or key.turn in wrapper_cells.values()
+                ):
+                    outstanding[identity] -= 1
+            if i < len(previous):
+                if changes[previous[i]] != stamp:
+                    incomplete = True
+                    break
+            else:
+                changes.append(stamp)
+        if from_tool and len(changes) > begin:
+            if key in delivered:
+                incomplete = True
+            delivered[key] = range(begin, len(changes))
+
+    for source, number, line in records(file, sid):
+        # Test the protocol header first. Most message bodies are unrelated
+        # to recovery and can include megabytes of inline media.
+        if b'"payload":{"type":"message","role":"assistant"' in line[:256]:
+            continue
         if not calls and not any(
             tag in line
             for tag in (
+                b'"message"',
+                b'"function_call"',
+                b'"function_call_output"',
+                b'"custom_tool_call"',
+                b'"custom_tool_call_output"',
+                b'"item_completed"',
+                b'"item_started"',
                 b'"turn_context"',
                 b'"compacted"',
                 b'"task_started"',
                 b'"thread_rolled_back"',
-                b"hooks.additional_context",
-                b"<skill>",
-                b"restore.py",
-                b"skills.selected_skill_instructions",
-                b"user.text",
-                b'"user_message"',
             )
         ):
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                if not interrupted_record(exc):
+                    raise
+            else:
+                # The writer can append LF to an incomplete UTF-8 sequence.
+                try:
+                    line.rstrip(b"\r\n").decode("utf-8")
+                except UnicodeDecodeError as err:
+                    if err.reason != "unexpected end of data":
+                        raise
+            incomplete = True
+            calls.clear()
+            wrappers.clear()
+            wrapper_cells.clear()
+            outstanding.clear()
+            continue
         p = row["payload"]
         kind = p.get("type")
+        location = f"L{number}"
+        if source != file:
+            location = f"{token(source.name) or 'prior-log'}:{location}"
         if row["type"] == "compacted":
             pending = True
             window = p.get("window_id", "")
         elif row["type"] == "event_msg" and kind == "task_started":
             turn = p.get("turn_id", "")
+        elif row["type"] == "event_msg" and kind == "item_started":
+            if event := item_event(p.get("item") or {}, False, location):
+                events.append(event)
         elif row["type"] == "event_msg" and kind == "item_completed":
             # Code Mode can construct a command dynamically or call a helper.
             # Its actual execution is stronger evidence than the JS source.
@@ -335,21 +977,25 @@ def history(file: Path, sid: str) -> History:
                 and command[1] in ("-lc", "-c")
                 and Path(command[0]).name in ("bash", "sh", "zsh")
                 and isinstance(command[2], str)
-                and (args := command_args(command[2], shell=True))
+                and "restore.py" in command[2]
             ):
-                for call_id in reversed(calls):
-                    if calls[call_id] == args:
-                        del calls[call_id]
-                        break
-                stamp = stamped(args, item.get("aggregated_output"))
-                if (
-                    item.get("status") == "completed"
-                    and item.get("exit_code") == 0
-                    and stamp
-                ):
-                    apply(stamp)
-                else:
+                output = item.get("aggregated_output")
+                if commands := marker_commands(command[2]):
+                    register(
+                        MarkerKey(
+                            command[2],
+                            str(item.get("process_id") or ""),
+                            p.get("turn_id") or "",
+                        ),
+                        commands,
+                        output,
+                        item.get("status") == "completed"
+                        and item.get("exit_code") == 0,
+                    )
+                elif RECEIPT.search(str(output)):
                     incomplete = True
+            if event := item_event(item, True, location):
+                events.append(event)
         elif row["type"] == "turn_context":
             disabled = set(p.get("disabled_plugin_ids") or [])
         elif row["type"] == "event_msg" and kind == "thread_rolled_back":
@@ -357,9 +1003,17 @@ def history(file: Path, sid: str) -> History:
             if count > 0:
                 if count > len(turns):
                     raise ValueError("cannot identify rollback boundary")
-                active, disabled, incomplete, pending, window, turn = turns[-count]
+                snapshot = turns[-count]
+                delivered, retracted = snapshot.delivered, snapshot.retracted
+                disabled, incomplete = snapshot.disabled, snapshot.incomplete
+                pending, window, turn = snapshot.pending, snapshot.window, snapshot.turn
+                del changes[snapshot.commands :]
+                del events[snapshot.tools :]
                 del turns[-count:]
                 calls.clear()
+                wrappers.clear()
+                wrapper_cells.clear()
+                outstanding.clear()
         if row["type"] != "response_item":
             continue
         if kind == "message":
@@ -375,18 +1029,28 @@ def history(file: Path, sid: str) -> History:
                         header, _, text = text.partition("\n")
                         if text.startswith(FOCUS_HEADER):
                             for name in header.removeprefix(PAUSED).split(", "):
-                                if name in active:
-                                    active[name] = Skill(name, "", "paused")
+                                changes.append(Skill(name, "", "paused"))
                     if text.startswith(FOCUS_HEADER):
                         pending = False
                         incomplete = False
+                        outstanding.clear()
+                        # Missing receipts have now been reported. Keep only
+                        # applied marks that a late failure could retract.
+                        delivered = {k: v for k, v in delivered.items() if v}
             elif p.get("role") == "user":
-                if "user.text" in tags:
+                if any(
+                    tag in ("user.text", "user.image", "user.audio") for tag in tags
+                ):
                     turns.append(
-                        History(
-                            active.copy(),
+                        Checkpoint(
+                            len(changes),
+                            len(events),
+                            delivered.copy(),
+                            retracted.copy(),
                             disabled,
-                            incomplete or bool(calls),
+                            incomplete
+                            or bool(calls)
+                            or any(n > 0 for n in outstanding.values()),
                             pending,
                             window,
                             turn,
@@ -399,24 +1063,94 @@ def history(file: Path, sid: str) -> History:
                     ):
                         skill = selected(part)
                         if skill:
-                            apply(skill)
+                            # Code Mode may print only stdout. A new user turn
+                            # alone does not end such a process. Supersede only
+                            # receipts with neither process nor turn identity.
+                            for key, positions in list(delivered.items()):
+                                if (
+                                    positions
+                                    and not key.pid
+                                    and not key.turn
+                                    and all(
+                                        changes[i].name == skill.name for i in positions
+                                    )
+                                ):
+                                    del delivered[key]
+                            changes.append(skill)
                         else:
                             incomplete = True
                     elif not tags and part.get("text", "").startswith("<skill>"):
                         incomplete = True
         elif kind in ("custom_tool_call", "function_call"):
             command = p.get("input") or p.get("arguments") or ""
-            if args := command_args(command):
-                calls[p["call_id"]] = args
+            executor = (kind, p.get("name")) in {
+                ("function_call", "exec_command"),
+                ("custom_tool_call", "exec"),
+                ("custom_tool_call", "functions.exec"),
+            } and p.get("namespace") in (None, "", "functions")
+            if executor and outstanding:
+                # A new execution may print the identical receipt. It cannot
+                # confirm a previous wrapper just because the turn matches.
+                incomplete |= any(n > 0 for n in outstanding.values())
+                outstanding.clear()
+            script = marker_script(command) if executor else ""
+            if commands := marker_commands(script):
+                calls[p["call_id"]] = (script, commands, turn)
+            elif ident := token(p.get("call_id")):
+                if executor and isinstance(command, str) and "restore.py" in command:
+                    wrappers[ident] = turn
+                name = token(p.get("name")) or "tool"
+                if namespace := token(p.get("namespace")):
+                    name = namespace + "." + name
+                cell = wait_cell(name, p.get("arguments"))
+                if cell and cell in wrapper_cells:
+                    wrappers[ident] = wrapper_cells.pop(cell)
+                events.append(ToolEvent(name, ident, "waiting", location, cell=cell))
         elif kind in ("custom_tool_call_output", "function_call_output"):
-            args = calls.pop(p.get("call_id"), [])
-            if args:
-                stamp = stamped(args, p.get("output"))
-                if stamp:
-                    apply(stamp)
-                else:
-                    incomplete = True
-    return History(active, disabled, incomplete or bool(calls), pending, window, turn)
+            if call := calls.pop(p.get("call_id"), None):
+                script, commands, origin = call
+                output = p.get("output")
+                success, pid = marker_result(output)
+                register(
+                    MarkerKey(script, pid, origin),
+                    commands,
+                    output,
+                    success,
+                    from_tool=True,
+                )
+            elif ident := token(p.get("call_id")):
+                cell = yielded_cell(p.get("output"))
+                if ident in wrappers:
+                    origin = wrappers.pop(ident)
+                    if cell:
+                        wrapper_cells[cell] = origin
+                    for receipt_match in RECEIPT.finditer(str(p.get("output"))):
+                        outstanding[origin, receipt_match[0]] += 1
+                    if not wrappers and not wrapper_cells:
+                        # Discard surplus confirmations before another call.
+                        outstanding = +outstanding
+                events.append(
+                    ToolEvent(
+                        "",
+                        ident,
+                        "returned",
+                        location,
+                        hints=tuple(process_hints(p.get("output"))),
+                        cell=cell,
+                    )
+                )
+    return History(
+        active_skills(changes, retracted),
+        disabled,
+        incomplete
+        or bool(calls)
+        or any(n > 0 for n in outstanding.values())
+        or any(not positions for positions in delivered.values()),
+        pending,
+        window,
+        turn,
+        tuple(events),
+    )
 
 
 def allowed(path: Path, plugin: str | None) -> bool:
@@ -434,6 +1168,27 @@ def allowed(path: Path, plugin: str | None) -> bool:
     )
 
 
+def worktree_owner(folder: Path) -> Path | None:
+    """Require both Git's worktree pointer and the owner's matching back-link."""
+    link = folder / ".git"
+    if not link.is_file() or link.is_symlink():
+        return None
+    prefix, _, name = link.read_text().strip().partition(": ")
+    if prefix != "gitdir":
+        return None
+    admin = (folder / name).resolve(strict=True)
+    common = admin.parent.parent
+    if admin.parent.name != "worktrees" or common.name != ".git":
+        return None
+    if (admin / (admin / "commondir").read_text().strip()).resolve(
+        strict=True
+    ) != common:
+        return None
+    if (admin / (admin / "gitdir").read_text().strip()).resolve(strict=True) != link:
+        return None
+    return common.parent
+
+
 def trusted_project(cwd: Path) -> Path | None:
     """Require explicit user trust for the nearest repository, never inherit HOME."""
     try:
@@ -446,6 +1201,13 @@ def trusted_project(cwd: Path) -> Path | None:
             if level == "untrusted":
                 return None
             if (folder / ".git").exists():
+                owner = worktree_owner(folder)
+                if owner and owner not in (HOME, Path("/")):
+                    trust = projects.get(str(owner), {}).get("trust_level")
+                    if trust == "untrusted":
+                        return None
+                    if trust == "trusted":
+                        return folder
                 return folder if level == "trusted" else None
     except (OSError, ValueError, AttributeError, RuntimeError):
         pass
@@ -456,7 +1218,7 @@ def claude_source(skill: Skill, project: Path | None) -> bytes | None:
     if (
         not project
         or not skill.references
-        or not re.fullmatch(r"[\w-][\w.-]*", skill.name)
+        or not re.fullmatch(r"[\w-][\w. -]*", skill.name)
     ):
         return None
     path = project / ".claude/skills" / skill.name / "SKILL.md"
@@ -468,33 +1230,42 @@ def claude_source(skill: Skill, project: Path | None) -> bytes | None:
     lines = data.decode("utf-8").splitlines()
     if not lines or lines[0] != "---" or "---" not in lines[1:]:
         return None
-    names = [
-        line[5:].strip().strip("'\"")
-        for line in lines[1 : lines.index("---", 1)]
-        if line.startswith("name:")
-    ]
+    names = []
+    for line in lines[1 : lines.index("---", 1)]:
+        if line.startswith("name:"):
+            value = line[5:].strip()
+            if not line[5:6].isspace():
+                return None
+            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                value = value[1:-1]
+            names.append(value)
     return data if names == [skill.name] else None
 
 
 def resolve(
     skill: Skill,
-    rows: list[Json],
+    source: Catalog,
     disabled: set[str],
     project: Path | None = None,
     cwd: Path | None = None,
 ) -> tuple[str, str]:
     candidates = [
         row
-        for row in rows
+        for row in source.rows
         if row.get("name") == skill.name
         and row.get("enabled") is True
         and row.get("pluginId") not in disabled
     ]
     path = Path(skill.path)
+    if skill.path in source.broken:
+        raise ValueError("invalid SKILL.md")
     data = claude_source(skill, project)
     if data is not None:
         if candidates:
             raise ValueError("ambiguous source")
+        if source.broken:
+            # This fallback depends on proving that the name is absent.
+            raise ValueError("incomplete catalog")
     else:
         if not candidates:
             raise ValueError("disabled or unavailable")
@@ -542,20 +1313,32 @@ def resolve(
 def render(
     prefix: str,
     active: dict[str, Skill],
-    rows: list[Json],
+    source: Catalog,
     disabled: set[str],
     project: Path | None = None,
     cwd: Path | None = None,
 ) -> str:
+    rules = skill_rules()
+    if source.broken:
+        prefix += "\nCodex could not load one or more SKILL.md files. Check the skill catalog."
     used = len(prefix.encode())
     kept: list[tuple[str, str]] = []
     warnings: list[str] = []
     paused = []
     for skill in reversed(active.values()):
         try:
+            if not next(
+                (
+                    enabled
+                    for selector, enabled in reversed(rules)
+                    if selector in (skill.name, skill.path)
+                ),
+                True,
+            ):
+                raise ValueError("disabled by CLI")
             if not skill.path:
                 raise ValueError("awaiting reactivation")
-            text, extra = resolve(skill, rows, disabled, project, cwd)
+            text, extra = resolve(skill, source, disabled, project, cwd)
             block = f"\n\nActive skill {skill.name} ({skill.path}), restored for the current task only. Continue from the current step.\n<skill>\n{name_header(skill)}\n{text}\n</skill>{extra}"
             size = len(block.encode())
             if used + size > LIMIT:
@@ -566,7 +1349,7 @@ def render(
             paused.append(skill.name)
             warnings.append(f"{skill.name}: unavailable")
         except ValueError as exc:
-            if str(exc) != "over budget":
+            if str(exc) not in ("over budget", "incomplete catalog"):
                 paused.append(skill.name)
             warnings.append(f"{skill.name}: {exc}")
     if paused:
@@ -615,6 +1398,19 @@ def duplicate(event: Json, state: History) -> bool:
     return False
 
 
+RECOVERY_ERRORS = (
+    ImportError,
+    OSError,
+    RuntimeError,
+    KeyError,
+    ValueError,
+    IndexError,
+    TypeError,
+    AttributeError,
+)
+UNAVAILABLE = "\nSkill recovery unavailable. Check this session's active skills and read them separately before continuing."
+
+
 def session(event: Json) -> str:
     if event.get("hook_event_name") != "SessionStart":
         return ""
@@ -630,31 +1426,28 @@ def session(event: Json) -> str:
             return GUIDE
         prefix = FOCUS + "\n" + GUIDE + f"\nCurrent session log: {file}"
         if state.incomplete:
-            prefix += "\nSome activations could not be verified. Check the original skill before use."
+            prefix += "\nSome records could not be verified. Check the original skill and tool status before use."
         if state.active:
-            cwd = Path(event["cwd"]).resolve()
-            prefix = render(
-                prefix,
-                state.active,
-                catalog(event["cwd"]),
-                state.disabled,
-                trusted_project(cwd),
-                cwd,
-            )
-        return "" if duplicate(event, state) else prefix
-    except (
-        OSError,
-        RuntimeError,
-        KeyError,
-        ValueError,
-        IndexError,
-        TypeError,
-        AttributeError,
-    ):
-        return (
-            prefix
-            + "\nSkill recovery unavailable. Check this session's active skills and read them separately before continuing."
-        )
+            try:
+                cwd = Path(event["cwd"]).resolve()
+                prefix = render(
+                    prefix,
+                    state.active,
+                    catalog(event["cwd"]),
+                    state.disabled,
+                    trusted_project(cwd),
+                    cwd,
+                )
+            except RECOVERY_ERRORS:
+                # A partial delivery must not acknowledge this window. Keep the
+                # tool index and let a queued compact or resume retry the skills.
+                prefix = UNAVAILABLE.strip() + "\n" + prefix
+                return prefix + tool_summary(state.tools, LIMIT - len(prefix.encode()))
+        if duplicate(event, state):
+            return ""
+        return prefix + tool_summary(state.tools, LIMIT - len(prefix.encode()))
+    except RECOVERY_ERRORS:
+        return prefix + UNAVAILABLE
 
 
 if __name__ == "__main__":
