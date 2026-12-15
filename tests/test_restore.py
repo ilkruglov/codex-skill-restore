@@ -2398,6 +2398,520 @@ class Recovery(unittest.TestCase):
                     self.assertIn("начало", result)
                 self.assertEqual("could not be verified" in result, intervening_done)
 
+    def activation(
+        self,
+        path: Path,
+        name: str,
+        *,
+        native: bool = False,
+        disabled: str = "",
+        code: int = 0,
+        command: str = "",
+        extra_output: str = "",
+        settings: dict[str, object] | None = None,
+        command_turn: str = "first",
+        context_turn: str = "first",
+    ) -> dict[str, object]:
+        args = ["use", name, str(path)]
+        cmd = command or marker_command(*args)
+        proof = r.receipt(args) + "\n" + extra_output
+        self.emit("event_msg", type="task_started", turn_id="first")
+        self.emit(
+            "turn_context",
+            turn_id=context_turn,
+            cwd=self.event["cwd"],
+            disabled_plugin_ids=[disabled] if disabled else [],
+        )
+        if native:
+            self.select(path, name)
+        if settings is not None:
+            self.emit("turn_context", turn_id="first", **settings)
+        self.emit(
+            "event_msg",
+            type="item_completed",
+            turn_id=command_turn,
+            item={
+                "type": "CommandExecution",
+                "id": "exec-test",
+                "command": ["bash", "-lc", cmd],
+                "status": "failed" if code else "completed",
+                "exit_code": code,
+                "aggregated_output": proof,
+            },
+        )
+        return dict(
+            self.event,
+            hook_event_name="PostToolUse",
+            turn_id="first",
+            tool_name="Bash",
+            tool_use_id="exec-test",
+            tool_input={"command": cmd},
+            tool_response=proof,
+        )
+
+    def test_first_load_uses_turn_directory_for_catalog_and_trust(self) -> None:
+        path = self.project_skill()
+        inside = self.event["cwd"]
+        outside = str(self.home)
+        for session, workdir, expected in (
+            (inside, outside, True),
+            (outside, inside, False),
+        ):
+            with self.subTest(session=session):
+                self.event["cwd"] = session
+                event = self.activation(path, "demo")
+                event["cwd"] = workdir
+                with patch.object(
+                    r, "catalog", return_value=r.Catalog(self.rows)
+                ) as catalog:
+                    result = r.session(event)
+                    self.assertEqual("DEMO-ORIGINAL" in result, expected)
+                    catalog.assert_called_once_with(session)
+                self.emit("compacted")
+                self.assertEqual("DEMO-ORIGINAL" in self.recover(), expected)
+
+    def test_first_load_uses_latest_turn_settings(self) -> None:
+        path = self.project_skill(".agents")
+        self.rows.append(
+            {"name": "demo", "enabled": True, "scope": "repo", "path": str(path)}
+        )
+        event = self.activation(path, "demo", settings={"cwd": str(self.home)})
+        self.assertIn("not permitted", r.session(event))
+        for settings in ({}, {"cwd": "relative"}, {"cwd": ""}):
+            with self.subTest(settings=settings):
+                event = self.activation(path, "demo", settings=settings)
+                with patch.object(r, "catalog") as catalog:
+                    self.assertIn("verification failed", r.session(event))
+                    catalog.assert_not_called()
+
+    def test_first_load_keeps_native_across_settings_only(self) -> None:
+        latest = {"cwd": self.event["cwd"], "effort": "high", "disabled_plugin_ids": []}
+        event = self.activation(
+            self.file, "abc:long", native=True, disabled="abc@m", settings=latest
+        )
+        self.assertEqual(r.session(event), "")
+        event = self.activation(
+            self.file,
+            "abc:long",
+            native=True,
+            settings=dict(latest, disabled_plugin_ids=["abc@m"]),
+        )
+        self.assertIn("not permitted", r.session(event))
+        for kind in ("compacted", "thread_rolled_back", "task_started"):
+            with self.subTest(boundary=kind):
+                self.select(self.file)
+                event = self.activation(self.file, "abc:long")
+                lines = self.log.read_text().splitlines()
+                if kind != "task_started":
+                    lines[-3] = json.dumps(
+                        {
+                            "type": "compacted" if kind == "compacted" else "event_msg",
+                            "payload": {"type": kind},
+                        }
+                    )
+                    self.log.write_text("\n".join(lines) + "\n")
+                self.assertIn(self.file.read_text(), r.session(event))
+
+    def test_first_load_explicit_reload(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        first = r.session(event)
+        self.assertEqual(first.count(self.file.read_text()), 1)
+        # Repeat the same successful command without starting a new turn.
+        completed = json.loads(self.log.read_text().splitlines()[-1])["payload"]
+        self.emit_hook(first)
+        completed["item"]["id"] = "exec-second"
+        self.emit("event_msg", **completed)
+        result = r.session(dict(event, tool_use_id="exec-second"))
+        self.assertEqual(result.count(self.file.read_text()), 1)
+
+    def test_first_load_existing_symlink_vs_replaced_reference(self) -> None:
+        path = self.add("personal", "See `references/rule.md`")
+        ref = path.parent / "references/rule.md"
+        ref.parent.mkdir()
+        ref.write_text("ORIGINAL-RULE")
+        pinned = self.activation(path, "personal")
+        target = ref.rename(ref.with_suffix(".old"))
+        ref.symlink_to(target)
+        self.assertIn("files changed", r.session(pinned))
+        self.emit("compacted")
+        self.assertIn("personal: changed", self.recover())
+
+        event = self.activation(path, "personal")
+        result = r.session(event)
+        self.assertIn("not permitted", result)
+        self.assertNotIn("ORIGINAL-RULE", result)
+        self.emit("compacted")
+        result = self.recover()
+        self.assertIn("personal: excluded reference", result)
+        self.assertNotIn("ORIGINAL-RULE", result)
+        self.assertIn("Reactivation required: personal", result)
+
+    def test_project_header_truncated_at_read_limit(self) -> None:
+        path = self.project_skill()
+        start = "---\nname: demo\ndescription: "
+        for case, body in (
+            ("split_utf8", start + "я" * r.LIMIT + "\n---\nPRIVATE"),
+            (
+                "partial_delimiter",
+                start.ljust(r.LIMIT - 3, "x")
+                + "\n---x: value\nname: other\n---\nPRIVATE",
+            ),
+        ):
+            with self.subTest(case=case):
+                path.write_text(body)
+                event = self.activation(path, "demo")
+                first = r.session(event)
+                with self.subTest(stage="activation"):
+                    self.assertIn("header could not be verified within 128 KiB", first)
+                    self.assertNotIn("Read authorized files", first)
+                    self.assertNotIn("description:", first)
+                self.emit("compacted")
+                for _ in range(2):
+                    result = self.recover()
+                    self.assertIn("header could not be verified within 128 KiB", result)
+                    self.assertNotIn("Reactivation required", result)
+                    self.assertNotIn("description:", result)
+                    self.emit_hook(result)
+                    self.emit("compacted")
+
+    def test_project_header_truncation_preserves_catalog_checks(self) -> None:
+        path = self.project_skill()
+        path.write_text("---\nname: demo\ndescription: " + "x" * r.LIMIT + "\n---\n")
+        other = self.add("demo", "OTHER")
+        event = self.activation(path, "demo")
+        self.assertIn("not permitted", r.session(event))
+        self.rows.pop()
+        with patch.object(
+            r, "catalog", return_value=r.Catalog(self.rows, frozenset({str(other)}))
+        ):
+            self.assertIn("verification failed", r.session(event))
+            self.emit("compacted")
+            self.assertIn("demo: incomplete catalog", self.recover())
+
+    def test_project_header_complete_at_read_limit(self) -> None:
+        path = self.project_skill()
+        header = "---\nname: demo\ndescription: ".ljust(r.LIMIT - 4, "x") + "\n---"
+        for end in ("", "\nPRIVATE", "\r\nPRIVATE"):
+            with self.subTest(end=end):
+                path.write_text(header + end)
+                event = self.activation(path, "demo")
+                self.assertIn("exceeds 128 KiB", r.session(event))
+                self.emit("compacted")
+                self.assertIn("demo: over budget", self.recover())
+
+    def test_project_header_complete_before_oversized_body(self) -> None:
+        path = self.project_skill()
+        header = b"---\nname: demo\n---"
+        for tail in (b"\n\xff\n", "\u2028".encode()):
+            with self.subTest(tail=tail):
+                path.write_bytes((header + tail + b"PRIVATE").ljust(r.LIMIT + 1, b"x"))
+                event = self.activation(path, "demo")
+                first = r.session(event)
+                with self.subTest(stage="activation"):
+                    self.assertIn("exceeds 128 KiB", first)
+                    self.assertNotIn("PRIVATE", first)
+                self.emit("compacted")
+                recovery = self.recover()
+                self.assertIn("demo: over budget", recovery)
+                self.assertNotIn("Reactivation required", recovery)
+                self.assertNotIn("PRIVATE", recovery)
+
+    def test_project_header_small_file_rejects_invalid_utf8(self) -> None:
+        path = self.project_skill()
+        path.write_bytes(b"---\nname: demo\n---\n\xff\nPRIVATE")
+        result = r.session(self.activation(path, "demo"))
+        self.assertIn("verification failed", result)
+        self.assertNotIn("PRIVATE", result)
+        self.emit("compacted")
+        self.assertIn("demo: unavailable", self.recover())
+
+    def test_project_header_missing_terminator_in_small_file(self) -> None:
+        path = self.project_skill()
+        path.write_text("---\nname: demo\nPRIVATE")
+        self.assertIn("not permitted", r.session(self.activation(path, "demo")))
+        self.emit("compacted")
+        self.assertIn("Reactivation required: demo", self.recover())
+
+    def test_first_load_large_project_skill_checks_source_before_budget(self) -> None:
+        path = self.project_skill()
+        original = path.read_text()
+        other = self.add("demo", "OTHER")
+        collision = self.rows.pop()
+        for case, reason, notice in (
+            ("collision", "ambiguous source", "not permitted"),
+            ("name", "disabled or unavailable", "not permitted"),
+            ("partial", "incomplete catalog", "verification failed"),
+        ):
+            with self.subTest(case=case):
+                text = (
+                    original.replace("name: demo", "name: other")
+                    if case == "name"
+                    else original
+                )
+                path.write_text(text.ljust(r.LIMIT, "x") + "я")
+                rows = [*self.rows, collision] if case == "collision" else self.rows
+                broken = frozenset({str(other)}) if case == "partial" else frozenset()
+                with patch.object(r, "catalog", return_value=r.Catalog(rows, broken)):
+                    event = self.activation(path, "demo")
+                    result = r.session(event)
+                    self.assertIn(notice, result)
+                    self.assertNotIn("DEMO-ORIGINAL", result)
+                    self.emit("compacted")
+                    recovery = self.recover()
+                    self.assertIn(f"demo: {reason}", recovery)
+                    self.assertEqual(
+                        "Reactivation required: demo" in recovery, case != "partial"
+                    )
+                    self.assertNotIn("DEMO-ORIGINAL", recovery)
+
+    def test_first_load_warns_for_confirmed_nonstandalone_use(self) -> None:
+        base = marker_command("use", "abc:long", str(self.file))
+        initial = self.log.read_bytes()
+        for suffix in (" 2>&1", " # note", ";", " | cat", " && echo ok", ""):
+            cmd = base + suffix if suffix else base.replace(" -I ", " ", 1)
+            with self.subTest(cmd=cmd):
+                self.log.write_bytes(initial)
+                event = self.activation(
+                    self.file,
+                    "abc:long",
+                    command=cmd,
+                    extra_output="ok\n" if "echo" in cmd else "",
+                )
+                with patch.object(r, "catalog") as catalog:
+                    result = r.session(event)
+                    self.assertIn("standalone", result)
+                    self.assertNotIn("начало", result)
+                    catalog.assert_not_called()
+                self.emit("compacted")
+                self.assertIn("начало", self.recover())
+
+    def test_first_load_rejects_extra_output_even_when_logged(self) -> None:
+        event = self.activation(self.file, "abc:long", extra_output="PRIVATE")
+        result = r.session(event)
+        self.assertIn("not loaded", result)
+        self.assertNotIn("PRIVATE", result)
+
+    def test_first_load_partial_catalog_notice(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        with patch.object(
+            r,
+            "catalog",
+            return_value=r.Catalog(self.rows, frozenset({"/bad/SKILL.md"})),
+        ):
+            result = r.session(event)
+            self.assertIn("начало", result)
+            self.assertIn("Check the skill catalog", result)
+            self.assertNotIn("/bad/", result)
+            result = r.session(self.activation(self.file, "abc:long", native=True))
+            self.assertIn("Check the skill catalog", result)
+            self.assertNotIn("начало", result)
+
+    def test_first_load_large_project_skill_at_partial_utf8_boundary(self) -> None:
+        path = self.project_skill()
+        path.write_text(path.read_text().ljust(r.LIMIT, "x") + "я")
+        result = r.session(self.activation(path, "demo"))
+        self.assertIn("128 KiB", result)
+        self.assertNotIn("DEMO-ORIGINAL", result)
+
+    def test_first_load_turn_ids_checked_independently(self) -> None:
+        for field in ("context_turn", "command_turn"):
+            with self.subTest(field=field):
+                event = self.activation(self.file, "abc:long", **{field: "other"})
+                self.assertIn("not loaded", r.session(event))
+
+    def test_first_load_cannot_cross_compaction_or_rollback(self) -> None:
+        for kind in ("compacted", "thread_rolled_back"):
+            with self.subTest(kind=kind):
+                event = self.activation(self.file, "abc:long")
+                if kind == "compacted":
+                    self.emit("compacted")
+                else:
+                    self.emit("event_msg", type=kind, num_turns=1)
+                self.assertIn("not loaded", r.session(event))
+
+    def test_first_load_reports_failure_category(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        self.rows[0]["enabled"] = False
+        self.assertIn("not permitted", r.session(event))
+        self.rows[0]["enabled"] = True
+        with patch.object(r, "catalog", side_effect=OSError("PRIVATE")):
+            result = r.session(event)
+            self.assertIn("verification failed", result)
+            self.assertNotIn("PRIVATE", result)
+        self.file.write_text("changed")
+        self.assertIn("files changed", r.session(event))
+        for size in (r.LIMIT - 1, r.LIMIT + 1):
+            self.file.write_text("x" * size)
+            self.assertIn("128 KiB", r.session(self.activation(self.file, "abc:long")))
+
+    def test_first_load_full_and_recoverable(self) -> None:
+        path = self.add(
+            "personal",
+            "START\n"
+            + "длинное правило\n" * 1800
+            + "MIDDLE\n"
+            + "другая строка\n" * 1800
+            + "END\n",
+        )
+        event = self.activation(path, "personal")
+        result = r.session(event)
+        self.assertEqual(result.count(path.read_text()), 1)
+        self.assertLessEqual(len(result.encode()), r.LIMIT)
+        self.assertNotIn(r.MARKER, result)
+        self.assertNotIn(r.FOCUS_HEADER, result)
+        self.emit_hook(result)
+        self.emit("compacted")
+        self.assertEqual(self.recover().count(path.read_text()), 1)
+
+    def test_first_load_native_and_references(self) -> None:
+        path = self.add("personal", "Check `references/rule.txt`.\n")
+        ref = path.parent / "references/rule.txt"
+        ref.parent.mkdir()
+        ref.write_text("PINNED-RULE\n")
+        event = self.activation(path, "personal", native=True)
+        result = r.session(event)
+        self.assertNotIn(path.read_text(), result)
+        self.assertIn(ref.read_text(), result)
+        ref.write_text("CHANGED-RULE")
+        result = r.session(event)
+        self.assertNotIn("CHANGED-RULE", result)
+        self.assertIn("files changed", result)
+        self.assertEqual(
+            r.session(self.activation(self.file, "abc:long", native=True)), ""
+        )
+
+    def test_first_load_plugin_and_turn(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        self.assertIn(self.file.read_text(), r.session(event))
+        for field in (
+            "session_id",
+            "turn_id",
+            "tool_use_id",
+            "transcript_path",
+            "tool_response",
+        ):
+            with self.subTest(field=field):
+                result = r.session(dict(event, **{field: "wrong"}))
+                self.assertNotIn("начало", result)
+                self.assertIn("not loaded", result)
+        for kwargs in ({"disabled": "abc@m"}, {"code": 1}):
+            with self.subTest(kwargs=kwargs):
+                result = r.session(self.activation(self.file, "abc:long", **kwargs))
+                self.assertNotIn("начало", result)
+                self.assertIn("not loaded", result)
+
+    def test_first_load_projects(self) -> None:
+        for folder in (".agents", ".claude"):
+            path = (
+                self.project_skill(folder)
+                if folder == ".agents"
+                else self.home / "repo/.claude/skills/demo/SKILL.md"
+            )
+            if folder == ".agents":
+                self.rows.append(
+                    {
+                        "name": "demo",
+                        "path": str(path),
+                        "scope": "repo",
+                        "enabled": True,
+                    }
+                )
+            else:
+                self.rows.pop()
+                path.parent.mkdir(parents=True)
+                path.write_text("---\nname: demo\n---\nDEMO-ORIGINAL\n")
+            event = self.activation(path, "demo")
+            self.assertIn(path.read_text(), r.session(event))
+            with patch.object(r, "trusted_project", return_value=None):
+                self.assertNotIn("DEMO-ORIGINAL", r.session(event))
+
+    def test_first_load_rejects_changed_disabled_or_oversized(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        self.rows[0]["enabled"] = False
+        self.assertNotIn("начало", r.session(event))
+        self.rows[0]["enabled"] = True
+        with patch.object(
+            r,
+            "codex_args",
+            return_value=[
+                "codex",
+                "-c",
+                'skills.config=[{name="abc:long",enabled=false}]',
+            ],
+        ):
+            self.assertNotIn("начало", r.session(event))
+        with patch.object(r, "catalog", side_effect=OSError("PRIVATE")):
+            result = r.session(event)
+            self.assertIn("not loaded", result)
+            self.assertNotIn("PRIVATE", result)
+        self.file.write_text("SUBSTITUTION")
+        self.assertNotIn("SUBSTITUTION", r.session(event))
+        self.file.write_text("FIRST" + "я" * (r.LIMIT // 2 - 10) + "LAST")
+        result = r.session(self.activation(self.file, "abc:long"))
+        self.assertIn("not loaded", result)
+        self.assertNotIn("FIRST", result)
+        self.assertLessEqual(len(result.encode()), r.LIMIT)
+
+    def test_first_load_ignores_non_activations(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        cmd = marker_command("use", "abc:long", str(self.file))
+        with patch.object(r, "catalog") as catalog:
+            for raw in (
+                "echo ok",
+                "cat " + r.__file__,
+                "echo " + cmd,
+                "# user's example of restore.py use",
+                cmd + " && false",
+                "cd . && " + cmd,
+                marker_command("done", "abc:long"),
+                None,
+            ):
+                with self.subTest(raw=raw):
+                    self.assertEqual(
+                        r.session(dict(event, tool_input={"command": raw})), ""
+                    )
+            self.assertEqual(r.session(dict(event, tool_input=["unexpected"])), "")
+            self.assertEqual(r.session(dict(event, tool_name="mcp__other__Bash")), "")
+            catalog.assert_not_called()
+
+    def test_activation_never_crosses_a_large_compaction(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        self.emit("compacted", replacement_history=["x" * (8 * r.LIMIT)])
+        self.assertIn("not loaded", r.session(event))
+
+    def test_activation_requires_matching_command_and_output(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        lines = self.log.read_text().splitlines()
+        for field, value in (
+            ("command", ["sh", "-c", "echo ok"]),
+            ("aggregated_output", "other"),
+        ):
+            with self.subTest(field=field):
+                row = json.loads(lines[-1])
+                row["payload"]["item"][field] = value
+                self.log.write_text("\n".join([*lines[:-1], json.dumps(row)]))
+                self.assertIn("not loaded", r.session(event))
+
+    def test_activation_cli_response_when_log_missing(self) -> None:
+        event = self.activation(self.file, "abc:long")
+        event["transcript_path"] = ""
+        result = subprocess.check_output(
+            [sys.executable, "-I", r.__file__], input=json.dumps(event).encode()
+        )
+        hook = json.loads(result)["hookSpecificOutput"]
+        self.assertEqual(hook["hookEventName"], "PostToolUse")
+        self.assertIn("not loaded", hook["additionalContext"])
+        self.assertNotIn("начало", hook["additionalContext"])
+
+    def test_initial_hook_manifest(self) -> None:
+        hooks = json.loads((PLUGIN / "hooks/hooks.json").read_text())["hooks"]
+        self.assertIn("PostToolUse", hooks)
+        (post,) = hooks["PostToolUse"]
+        self.assertEqual(post["matcher"], "^Bash$")
+        self.assertEqual(post["hooks"][0]["additionalContextLimit"], 0)
+        self.assertIn("middle", r.GUIDE)
+        self.assertNotIn("A marker does not load a skill", r.GUIDE)
+
     def test_manifest(self) -> None:
         data = json.loads((PLUGIN / "hooks/hooks.json").read_text())
         self.assertEqual(

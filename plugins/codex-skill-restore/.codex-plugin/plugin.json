@@ -1,10 +1,10 @@
 {
   "name": "codex-skill-restore",
   "version": "0.1.0",
-  "description": "Restore active skill instructions and check work in progress after context compaction in Codex CLI.",
+  "description": "Load full skills on use in Codex CLI and recover active instructions and recent tool activity after compaction.",
   "interface": {
     "displayName": "Codex Skill Restore",
-    "shortDescription": "Recover active skills after context compaction",
+    "shortDescription": "Load full skills and recover them after compaction",
     "category": "Productivity"
   }
 }

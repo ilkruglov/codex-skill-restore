@@ -1,4 +1,4 @@
-"""Codex SessionStart hook and stateless markers for intentionally activated skills."""
+"""Codex hooks and stateless markers for intentionally activated skills."""
 
 from __future__ import annotations
 
@@ -32,12 +32,12 @@ PAUSED = "Reactivation required: "
 MARKER = "skill-restore-v1:"
 RECEIPT = re.compile(MARKER + r"([a-zA-Z0-9_=-]+)")
 SCRIPT = shlex.quote(str(Path(__file__).resolve()))
-GUIDE = f"""Skill recovery in this thread: Codex-selected $skills are registered automatically.
-When actually applying a skill you chose, including project .claude/skills and .agents/skills, run this separate command and display stdout. Also run it for a $skill with local references/ rules to pin those files. For .claude/skills use the name in the SKILL.md front matter.
+GUIDE = f"""Codex-selected $skills are registered automatically. For a skill you choose to apply, run this standalone command first and display stdout. Also use it to pin local references/ rules for a $skill. Use the exact catalog name (including plugin prefix) or the front matter name for a trusted project .claude/skills file.
 python3 -I {SCRIPT} use NAME /absolute/path/to/SKILL.md
-When finished with a skill (including a $skill), run and display the result of:
+Wait for the complete skill and its rules before acting. A receipt alone is not the body. If you already have the complete text, do not reread it. If the hook is missing, read authorized files in small consecutive ranges through EOF. Check for gaps in the middle even when the last line is visible. Do not register files merely inspected.
+When finished with a skill (including a $skill), run separately and display stdout:
 python3 -I {SCRIPT} done NAME
-Use the exact catalog name including any plugin prefix. Use separate calls for long files and check the end. A marker does not load a skill. Do not register files merely inspected. Do not ask the user to track skills or supply compaction instructions."""
+Do not ask the user to track skills or supply compaction instructions."""
 FOCUS = """Context was compacted. Before continuing, silently reconcile these five points with the current task and the latest user request:
 1. Exact commands — verify commands, paths and running job IDs before relying on or repeating them.
 2. Long materials — locate the originals of important inputs, tool results and reviewer reports.
@@ -54,6 +54,22 @@ class Skill(NamedTuple):
     path: str
     digest: str
     references: str = ""  # Older receipts and native $ selections carry no snapshot.
+
+
+class SkillDenied(ValueError):
+    """The current catalog or trust policy does not permit this source."""
+
+
+class SkillChanged(ValueError):
+    """The skill or a pinned reference no longer matches its snapshot."""
+
+
+class SkillTooLarge(ValueError):
+    """The bundle cannot fit into the hook's text budget."""
+
+
+class HeaderTooLarge(SkillTooLarge):
+    """The bounded read did not include a complete project skill header."""
 
 
 def digest(data: bytes) -> str:
@@ -94,13 +110,15 @@ def related(path: Path, data: bytes, *, pinned: bool = False) -> str:
     for name in names:
         ref = path.parent / name
         if ref.resolve() != ref:
-            raise ValueError("changed or excluded reference")
+            if pinned:
+                raise SkillChanged("changed reference path")
+            raise SkillDenied("excluded reference path")
         contents = read(ref)
         total += len(contents)
         if total > LIMIT:
-            raise ValueError(
-                "changed reference exceeds budget" if pinned else "over budget"
-            )
+            if pinned:
+                raise SkillChanged("changed reference exceeds budget")
+            raise SkillTooLarge("over budget")
         parts.append(f"\n\nRelated file {name}\n{contents.decode('utf-8')}")
     return "".join(parts)
 
@@ -789,6 +807,21 @@ def active_skills(changes: list[Skill], retracted: set[int]) -> dict[str, Skill]
     return active
 
 
+def shell_script(item: Json) -> str:
+    argv = item.get("command")
+    if (
+        item.get("type") == "CommandExecution"
+        and isinstance(argv, list)
+        and len(argv) == 3
+        and isinstance(argv[0], str)
+        and Path(argv[0]).name in ("bash", "sh", "zsh")
+        and argv[1] in ("-lc", "-c")
+        and isinstance(argv[2], str)
+    ):
+        return argv[2]
+    return ""
+
+
 def history(file: Path, sid: str) -> History:
     changes: list[Skill] = []
     retracted: set[int] = set()
@@ -969,21 +1002,13 @@ def history(file: Path, sid: str) -> History:
             # Code Mode can construct a command dynamically or call a helper.
             # Its actual execution is stronger evidence than the JS source.
             item = p.get("item") or {}
-            command = item.get("command")
-            if (
-                item.get("type") == "CommandExecution"
-                and isinstance(command, list)
-                and len(command) == 3
-                and command[1] in ("-lc", "-c")
-                and Path(command[0]).name in ("bash", "sh", "zsh")
-                and isinstance(command[2], str)
-                and "restore.py" in command[2]
-            ):
+            command = shell_script(item)
+            if "restore.py" in command:
                 output = item.get("aggregated_output")
-                if commands := marker_commands(command[2]):
+                if commands := marker_commands(command):
                     register(
                         MarkerKey(
-                            command[2],
+                            command,
                             str(item.get("process_id") or ""),
                             p.get("turn_id") or "",
                         ),
@@ -1226,20 +1251,40 @@ def claude_source(skill: Skill, project: Path | None) -> bytes | None:
         return None
     data = read(path)
     if digest(data) != skill.digest:
-        raise ValueError("changed since activation")
-    lines = data.decode("utf-8").splitlines()
-    if not lines or lines[0] != "---" or "---" not in lines[1:]:
-        return None
+        raise SkillChanged("changed since activation")
+    return data
+
+
+def check_project_header(data: bytes, name: str) -> None:
+    oversized = len(data) > LIMIT
+    # An oversized prefix is only inspected for metadata, never delivered.
+    text = data.decode("utf-8", errors="replace" if oversized else "strict")
+    if oversized:
+        # The read boundary is not EOF. Keep a trailing "---" from matching
+        # unless splitlines() sees its line break.
+        text += "\ufffd"
+    lines = text.splitlines()
+    if not lines or lines[0] != "---":
+        raise SkillDenied("disabled or unavailable")
+    try:
+        end = lines.index("---", 1)
+    except ValueError:
+        if oversized:
+            raise HeaderTooLarge(
+                "header could not be verified within 128 KiB"
+            ) from None
+        raise SkillDenied("disabled or unavailable") from None
     names = []
-    for line in lines[1 : lines.index("---", 1)]:
+    for line in lines[1:end]:
         if line.startswith("name:"):
             value = line[5:].strip()
             if not line[5:6].isspace():
-                return None
+                raise SkillDenied("disabled or unavailable")
             if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
                 value = value[1:-1]
             names.append(value)
-    return data if names == [skill.name] else None
+    if names != [name]:
+        raise SkillDenied("disabled or unavailable")
 
 
 def resolve(
@@ -1258,19 +1303,20 @@ def resolve(
     ]
     path = Path(skill.path)
     if skill.path in source.broken:
-        raise ValueError("invalid SKILL.md")
+        raise SkillDenied("invalid SKILL.md")
     data = claude_source(skill, project)
     if data is not None:
         if candidates:
-            raise ValueError("ambiguous source")
+            raise SkillDenied("ambiguous source")
         if source.broken:
             # This fallback depends on proving that the name is absent.
             raise ValueError("incomplete catalog")
+        check_project_header(data, skill.name)
     else:
         if not candidates:
-            raise ValueError("disabled or unavailable")
+            raise SkillDenied("disabled or unavailable")
         if len(candidates) > 1:
-            raise ValueError("ambiguous source")
+            raise SkillDenied("ambiguous source")
         row = candidates[0]
         plugin = row.get("pluginId")
         if row.get("scope") == "repo":
@@ -1289,12 +1335,12 @@ def resolve(
         else:
             valid = row.get("scope") == "user" and allowed(path, plugin)
         if not valid or str(row["path"]) != skill.path:
-            raise ValueError("changed or excluded source")
+            raise SkillDenied("changed or excluded source")
         data = read(path)
         if digest(data) != skill.digest:
-            raise ValueError("changed or incomplete at activation")
+            raise SkillChanged("changed or incomplete at activation")
     if len(data) > LIMIT:
-        raise ValueError("over budget")
+        raise SkillTooLarge("over budget")
     text = data.decode("utf-8")
     if not skill.references:
         notice = (
@@ -1305,9 +1351,26 @@ def resolve(
         return text, notice
     extra = related(path, data, pinned=skill.references != "unavailable")
     if digest(extra.encode()) != skill.references:
-        raise ValueError("changed or unavailable reference")
+        raise SkillChanged("changed or unavailable reference")
     # Codex strips trailing whitespace from hook output, including a final LF.
     return text, (extra + "\nEnd of related files." if extra else "")
+
+
+CATALOG_NOTICE = (
+    "\nCodex could not load one or more SKILL.md files. Check the skill catalog."
+)
+
+
+def check_enabled(skill: Skill, rules: list[tuple[str, bool]]) -> None:
+    if not next(
+        (
+            enabled
+            for selector, enabled in reversed(rules)
+            if selector in (skill.name, skill.path)
+        ),
+        True,
+    ):
+        raise SkillDenied("disabled by CLI")
 
 
 def render(
@@ -1320,36 +1383,28 @@ def render(
 ) -> str:
     rules = skill_rules()
     if source.broken:
-        prefix += "\nCodex could not load one or more SKILL.md files. Check the skill catalog."
+        prefix += CATALOG_NOTICE
     used = len(prefix.encode())
     kept: list[tuple[str, str]] = []
     warnings: list[str] = []
     paused = []
     for skill in reversed(active.values()):
         try:
-            if not next(
-                (
-                    enabled
-                    for selector, enabled in reversed(rules)
-                    if selector in (skill.name, skill.path)
-                ),
-                True,
-            ):
-                raise ValueError("disabled by CLI")
+            check_enabled(skill, rules)
             if not skill.path:
                 raise ValueError("awaiting reactivation")
             text, extra = resolve(skill, source, disabled, project, cwd)
             block = f"\n\nActive skill {skill.name} ({skill.path}), restored for the current task only. Continue from the current step.\n<skill>\n{name_header(skill)}\n{text}\n</skill>{extra}"
             size = len(block.encode())
             if used + size > LIMIT:
-                raise ValueError("over budget")
+                raise SkillTooLarge("over budget")
             kept.append((skill.name, block))
             used += size
         except (OSError, RuntimeError, UnicodeError):
             paused.append(skill.name)
             warnings.append(f"{skill.name}: unavailable")
         except ValueError as exc:
-            if str(exc) not in ("over budget", "incomplete catalog"):
+            if not isinstance(exc, SkillTooLarge) and str(exc) != "incomplete catalog":
                 paused.append(skill.name)
             warnings.append(f"{skill.name}: {exc}")
     if paused:
@@ -1411,16 +1466,200 @@ RECOVERY_ERRORS = (
 UNAVAILABLE = "\nSkill recovery unavailable. Check this session's active skills and read them separately before continuing."
 
 
+LOAD_FAILED = "Skill not loaded: verification failed. Check the command, session log and catalog before using the skill."
+LOAD_DENIED = "Skill not loaded: source not permitted or ambiguous. Do not use it. Check skill settings and project trust."
+LOAD_CHANGED = "Skill not loaded: files changed or no longer match the snapshot. Review the files before reactivation."
+LOAD_TOO_LARGE = "Skill not loaded: exceeds 128 KiB. Read authorized files in small consecutive ranges through EOF, checking for gaps."
+LOAD_SEPARATELY = "Skill not loaded: run use as a standalone python3 -I command before relying on the skill."
+
+
+def transcript(event: Json) -> Path:
+    file = Path(event.get("transcript_path") or "").resolve()
+    if not file.is_relative_to(CODEX / "sessions") or file.suffix != ".jsonl":
+        raise ValueError("unavailable transcript")
+    return file
+
+
+def activation_context(
+    event: Json, skill: Skill, command: str
+) -> tuple[Path, set[str], bool]:
+    """Use the latest settings and any native selection in this turn and window."""
+    turn = event.get("turn_id")
+    call = event.get("tool_use_id")
+    if not turn or not call or not event.get("session_id"):
+        raise ValueError("missing activation identity")
+    latest: Json | None = None
+    confirmed = native = selected_here = False
+    with transcript(event).open("rb") as stream:
+        header = json.loads(stream.readline())
+        if (
+            header["type"] != "session_meta"
+            or header["payload"]["id"] != event["session_id"]
+        ):
+            raise ValueError("wrong session")
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            end = len(data)
+            while end:
+                start = data.rfind(b"\n", 0, end - 1) + 1
+                stop, end = end, start
+                # Avoid decoding unrelated tool output, including inline media.
+                head = data[start : min(stop, start + 256)]
+                boundary = any(
+                    tag in head
+                    for tag in (
+                        b'"turn_context"',
+                        b'"task_started"',
+                        b'"compacted"',
+                        b'"thread_rolled_back"',
+                    )
+                )
+                if (
+                    not boundary
+                    and b'"item_completed"' not in head
+                    and b'"message"' not in head
+                ):
+                    continue
+                if stop - start > 8 * LIMIT:
+                    if boundary:
+                        break
+                    continue
+                row = json.loads(data[start:stop])
+                p = row["payload"]
+                if row["type"] == "turn_context":
+                    if p.get("turn_id") != turn or not confirmed:
+                        break
+                    # Codex can publish new settings mid-turn. A selection belongs
+                    # to the settings record preceding it in chronological order.
+                    if latest is None:
+                        latest = p
+                    native |= selected_here
+                    selected_here = False
+                if row["type"] == "compacted" or (
+                    row["type"] == "event_msg"
+                    and p.get("type") in ("thread_rolled_back", "task_started")
+                ):
+                    break
+                if row["type"] == "event_msg" and p.get("type") == "item_completed":
+                    item = p.get("item") or {}
+                    if confirmed or item.get("id") != call:
+                        continue
+                    if not (
+                        p.get("turn_id") == turn
+                        and shell_script(item) == command
+                        and item.get("status") == "completed"
+                        and item.get("exit_code") == 0
+                        and item.get("aggregated_output", "").strip()
+                        == event["tool_response"].strip()
+                    ):
+                        break
+                    confirmed = True
+                if (
+                    row["type"] == "response_item"
+                    and p.get("type") == "message"
+                    and p.get("role") == "user"
+                ):
+                    tags = (
+                        p.get("internal_chat_message_metadata_passthrough") or {}
+                    ).get("content_item_kinds", [])
+                    for tag, part in zip(tags, p["content"], strict=False):
+                        if tag == "skills.selected_skill_instructions" and selected(
+                            part
+                        ) == skill._replace(references=""):
+                            selected_here = True
+    if latest is None:
+        raise ValueError("activation not confirmed")
+    # PostToolUse.cwd can point at an unrelated command workdir.
+    cwd = Path(latest["cwd"])
+    if not cwd.is_absolute():
+        raise ValueError("missing turn directory")
+    disabled = latest.get("disabled_plugin_ids") or []
+    if not isinstance(disabled, list) or not all(isinstance(v, str) for v in disabled):
+        raise ValueError("invalid plugin settings")
+    return cwd.resolve(), set(disabled), native
+
+
+def first_load(event: Json) -> str:
+    """Only a standalone use with a matching successful command can load a skill."""
+    tool_input = event.get("tool_input")
+    if event.get("tool_name") != "Bash" or not isinstance(tool_input, dict):
+        return ""
+    command = tool_input.get("command")
+    if (
+        not isinstance(command, str)
+        or "restore.py" not in command
+        or "use" not in command
+    ):
+        return ""
+    commands = marker_commands(command)
+    if not any(args[0] == "use" for args in commands):
+        return ""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = []
+    standalone = (
+        len(argv) == 6
+        and argv[0] in ("python3", "/usr/bin/python3")
+        and argv[1:4] == ["-I", str(Path(__file__).resolve()), "use"]
+        and commands == [argv[3:]]
+    )
+    try:
+        proof = event["tool_response"].strip()
+        if not standalone:
+            for args, match in zip(commands, RECEIPT.finditer(proof)):
+                skill = stamped(args, match[0])
+                if not skill:
+                    break
+                if skill.path:
+                    activation_context(event, skill, command)
+                    return LOAD_SEPARATELY
+            return ""
+        if (
+            not RECEIPT.fullmatch(proof)
+            or not (skill := stamped(commands[0], proof))
+            or not skill.references
+        ):
+            return LOAD_FAILED
+        cwd, disabled, native = activation_context(event, skill, command)
+    except RECOVERY_ERRORS:
+        return LOAD_FAILED if standalone else ""
+    try:
+        source = catalog(str(cwd))
+        check_enabled(skill, skill_rules())
+        body, extra = resolve(skill, source, disabled, trusted_project(cwd), cwd)
+        if native and not extra:
+            return CATALOG_NOTICE.strip() if source.broken else ""
+        note = "Skill loaded for the current task. Follow these instructions before acting."
+        if source.broken:
+            note += CATALOG_NOTICE
+        if native:
+            note += "\nThe selected skill is already present. Its verified related files follow."
+        else:
+            note += f"\n<skill>\n{name_header(skill)}\n{body}\n</skill>"
+        result = note + extra + "\nEnd of skill activation."
+        return result if len(result.encode()) <= LIMIT else LOAD_TOO_LARGE
+    except SkillDenied:
+        return LOAD_DENIED
+    except SkillChanged:
+        return LOAD_CHANGED
+    except HeaderTooLarge as exc:
+        return f"Skill not loaded: {exc}. Do not use unverified instructions."
+    except SkillTooLarge:
+        return LOAD_TOO_LARGE
+    except RECOVERY_ERRORS:
+        return LOAD_FAILED
+
+
 def session(event: Json) -> str:
+    if event.get("hook_event_name") == "PostToolUse":
+        return first_load(event)
     if event.get("hook_event_name") != "SessionStart":
         return ""
     if event.get("source") not in ("compact", "resume"):
         return GUIDE
     prefix = GUIDE if event.get("source") == "resume" else FOCUS + "\n" + GUIDE
     try:
-        file = Path(event.get("transcript_path") or "").resolve()
-        if not file.is_relative_to(CODEX / "sessions") or file.suffix != ".jsonl":
-            raise ValueError("unavailable transcript")
+        file = transcript(event)
         state = history(file, event["session_id"])
         if event.get("source") == "resume" and not state.pending:
             return GUIDE
@@ -1454,7 +1693,18 @@ if __name__ == "__main__":
     if sys.argv[1:]:
         print(receipt(sys.argv[1:]))
     else:
-        result = session(json.load(sys.stdin.buffer))
-        if len(result.encode()) > LIMIT:
+        event = json.load(sys.stdin.buffer)
+        result = session(event)
+        if result and event.get("hook_event_name") == "PostToolUse":
+            result = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": result,
+                    }
+                },
+                ensure_ascii=False,
+            )
+        elif len(result.encode()) > LIMIT:
             result = FOCUS + "\nSkill recovery unavailable: budget exceeded."
         sys.stdout.buffer.write(result.encode())

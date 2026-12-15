@@ -1,8 +1,17 @@
 {
-  "description": "Track explicit skill use in this chat and restore complete active instructions after compaction.",
+  "description": "Load verified skills on use and restore active instructions after compaction.",
   "hooks": {
     "SessionStart": [{
       "matcher": "^(startup|resume|compact|clear|fork)$",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 -I \"${PLUGIN_ROOT}/scripts/restore.py\"",
+        "timeout": 15,
+        "additionalContextLimit": 0
+      }]
+    }],
+    "PostToolUse": [{
+      "matcher": "^Bash$",
       "hooks": [{
         "type": "command",
         "command": "python3 -I \"${PLUGIN_ROOT}/scripts/restore.py\"",

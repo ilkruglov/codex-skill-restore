@@ -2,7 +2,7 @@
 
 [Русский](README.ru.md) · [MIT license](LICENSE)
 
-Keep active skills available when Codex CLI compacts a long conversation. The plugin puts the full text of each eligible `SKILL.md` back into the main chat and asks the agent to check what changed before continuing.
+When the agent chooses a skill in Codex CLI and runs `use`, the plugin delivers the full `SKILL.md` and its related rules immediately. After compaction it restores active skills in the main chat and adds an index of recent tool calls.
 
 For example, you select a writing skill, then spend several turns revising a draft. After `/compact`, Codex receives the writing rules again. If the rules changed on disk, the plugin warns the agent and skips them until you or the agent activate the skill again.
 
@@ -19,7 +19,7 @@ codex plugin add codex-skill-restore@codex-skill-restore
 
 To install from a checkout instead, run `codex plugin marketplace add "$PWD"` from the repository root in place of the first command. Keep the checkout for future updates.
 
-Open Codex, run `/hooks`, inspect the `codex-skill-restore` **SessionStart** command and approve it. Start a new chat or resume one. Check trust again after updates.
+Open Codex, run `/hooks`, inspect and approve both commands for `codex-skill-restore`. **SessionStart** tells the agent how to mark skills and restores context. **PostToolUse** delivers instructions immediately after `use`. Start a new chat or resume one. Check trust again after updates.
 
 When an update changes the installation path, the hook can no longer recognize old `use` and `done` commands. In a resumed chat, ask the agent to mark the current skills and completed skills again.
 
@@ -31,9 +31,19 @@ When an update changes the installation path, the hook can no longer recognize o
 2. Run `/compact` before finishing the task.
 3. Ask which skill is active and what instructions were restored. For an exact check, inspect the local session log for the hook message containing `Active skill` and the full skill body.
 
-The agent receives instructions to mark skills it chooses with `use` and to mark finished skills with `done`. You do not need to type these commands or write a compaction prompt. Reading a file alone does not register a skill. If the agent misses a marker, a skill may be missing or stay active too long. Quote skill names containing spaces. Separate marker calls are the most reliable. For a chain joined by `&&`, the hook checks receipts in order and warns when only a prefix can be verified.
+## Loading before compaction
 
-If the hook finds a command mentioning `restore.py` and a receipt in its output but cannot parse the command, it warns the agent and leaves the marker unapplied. For example, the agent should run `python3` separately instead of using `cd … && python3 …`.
+To test the first load, ask the agent to apply an installed skill by name without `$`. Look in the session log for a message from `Skill loaded` through `End of skill activation.` and compare it with the source file. You do not need to type marker commands or write a compaction prompt.
+
+The agent receives `python3 -I /path/to/restore.py use NAME /path/to/SKILL.md` with the installed script path. Immediate loading requires a standalone command. The hook checks commands after Bash calls and queries the skill catalog only for a confirmed `use`. The agent runs `done NAME` through the same script when finished. Quote names containing spaces.
+
+Skills selected with `$` register automatically. If Codex has already supplied the exact file in full on the current turn since the last compaction or rollback, `use` adds only the related rules. Otherwise an explicit repeat of `use` reloads the skill. Reading a file alone does not register it.
+
+The command receipt alone does not contain instructions. If the hook is unavailable or the bundle exceeds the budget, the agent is instructed to read authorized files in small consecutive ranges through EOF. Even when the first and last lines are visible, the middle may be missing. Recovery after compaction separately handles marker chains joined by `&&` and warns if only a prefix can be verified.
+
+The latest settings for the current turn determine the catalog and project trust. Changing a command’s `workdir` does not change the session project. A failure notice indicates what to check. Do not use an excluded or ambiguous source. Review changed files before reactivation. For technical failures check the command, log and catalog.
+
+Even a trailing comment after `use` can prevent immediate loading. If the hook confirms such a marker from the log and receipt, it tells the agent to run `python3 -I` separately. During recovery after compaction, an unrecognized command mentioning `restore.py` with a receipt in its output, such as `cd … && python3 …`, triggers a warning and is skipped.
 
 An early tool response alone causes no warning once the command is unambiguously confirmed. If the first call returned only text and identical commands share a turn or lack turn IDs, the hook may be unable to distinguish a repeat from a late confirmation. In that case it keeps the previous skill state and issues a warning. If the hook warns about unverified records, the agent should check which skills are active and repeat the marker if needed.
 
@@ -54,13 +64,13 @@ The agent uses `use` to record the hashes of direct local Markdown and text refe
 
 Use simple file names with letters, digits, spaces, underscores, dots or hyphens and a lowercase `.md` or `.txt` extension. Inline links also accept `%20` for spaces. Paths containing characters such as `+` or parentheses can be skipped without warning.
 
-- The hook has a [128 KiB UTF-8 budget](plugins/codex-skill-restore/scripts/restore.py#L26) including warnings. Newer activations have priority. Each skill and its recorded references fit together or are skipped together.
+- Each hook message has a [128 KiB UTF-8 budget](plugins/codex-skill-restore/scripts/restore.py#L26) for model-visible text including warnings. The JSON envelope is excluded. If the hook cannot verify a project `.claude` skill’s header within this limit, it skips the skill and warns the agent without requiring a new `use`. Newer activations have priority during recovery. Each skill and its recorded references fit together or are skipped together.
 - Changed, missing or ambiguous sources trigger a warning. Review the files before reactivating the skill. System skills and symlinked paths are excluded.
 - Recovery depends on the local Codex session format. This plugin targets the main chat. A missing transcript prevents recovery. Ordinary file reads can still be truncated.
 
 ## Tool activity after compaction
 
-The same hook adds a short index of recent activity in this chat. It works even when no skill is active. Each entry identifies a tool, a Codex call or event ID, the last observed state and a line in the local JSONL session log. An earlier log filename appears when a revert retained a prefix of that file.
+The `SessionStart` hook adds a short index of recent activity in this chat. It works even when no skill is active. Each entry identifies a tool, a Codex call or event ID, the last observed state and a line in the local JSONL session log. An earlier log filename appears when a revert retained a prefix of that file.
 
 For example, `mcp.queue.submit exec-42 completed L81` means the tool call completed. The job it submitted may still be running. The agent can read line 81 for the original response, find the service's job ID and check its current status before considering a retry. The hook never runs tools on your behalf or authorizes a second submission.
 
@@ -81,7 +91,7 @@ The hook asks the agent to reconcile exact commands, source materials, completed
 
 If a skill is missing, check `/hooks`, the original activation, the project's trust settings and the hook warnings in the session log. After changing a skill, activate it again. To test automatic compaction, see the [optional CLI settings](docs/README.md).
 
-Disable the hook in `/hooks` to pause recovery. To uninstall the plugin and remove its marketplace, run
+Disable both hooks in `/hooks` to pause loading and recovery. To uninstall the plugin and remove its marketplace, run
 
 ```bash
 codex plugin remove codex-skill-restore@codex-skill-restore
