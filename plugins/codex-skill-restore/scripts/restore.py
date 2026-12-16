@@ -572,7 +572,10 @@ def yielded_cell(output: object) -> str:
     if isinstance(output, list) and output and isinstance(output[0], dict):
         output = output[0].get("text")
     if isinstance(output, str):
-        match = re.match(r"Script running with cell ID ([0-9]{1,19})\n", output)
+        match = re.match(
+            r"Script running with cell ID ((?:g[0-9]{1,10}:)?[0-9]{1,19})(?:\r?\n|$)",
+            output,
+        )
         if match:
             return match[1]
     return ""
@@ -756,6 +759,15 @@ def interrupted_record(exc: json.JSONDecodeError) -> bool:
     """Codex may append a newline to an unfinished record before resuming."""
     data = exc.doc.rstrip()
     if not data.lstrip().startswith("{"):
+        return False
+    # The decoder stops at the first unfinished part of a number. A single
+    # digit must advance it to the end, still inside the enclosing object.
+    line = exc.doc.rstrip("\r\n")
+    if line[exc.pos :] in {"-", ".", "e", "e+", "e-", "E", "E+", "E-"}:
+        try:
+            json.loads(line + "0")
+        except json.JSONDecodeError as probe:
+            return probe.pos == len(line) + 1 and probe.msg == "Expecting ',' delimiter"
         return False
     return (
         exc.pos >= len(data)
@@ -949,20 +961,24 @@ def history(file: Path, sid: str) -> History:
         # to recovery and can include megabytes of inline media.
         if b'"payload":{"type":"message","role":"assistant"' in line[:256]:
             continue
-        if not calls and not any(
-            tag in line
-            for tag in (
-                b'"message"',
-                b'"function_call"',
-                b'"function_call_output"',
-                b'"custom_tool_call"',
-                b'"custom_tool_call_output"',
-                b'"item_completed"',
-                b'"item_started"',
-                b'"turn_context"',
-                b'"compacted"',
-                b'"task_started"',
-                b'"thread_rolled_back"',
+        if (
+            not calls
+            and line[-16:].rstrip().endswith(b"}")
+            and not any(
+                tag in line
+                for tag in (
+                    b'"message"',
+                    b'"function_call"',
+                    b'"function_call_output"',
+                    b'"custom_tool_call"',
+                    b'"custom_tool_call_output"',
+                    b'"item_completed"',
+                    b'"item_started"',
+                    b'"turn_context"',
+                    b'"compacted"',
+                    b'"task_started"',
+                    b'"thread_rolled_back"',
+                )
             )
         ):
             continue

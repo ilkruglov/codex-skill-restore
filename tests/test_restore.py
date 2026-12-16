@@ -1188,6 +1188,77 @@ class Recovery(unittest.TestCase):
         )
         self.assertIn("cell_hint=7 L3", self.recover())
 
+    def test_tool_cell_headers(self) -> None:
+        for cell, ending in (("g2:261", "\n"), ("8", "\r\n"), ("9", "")):
+            with self.subTest(cell=cell):
+                ident = f"call_{cell}"
+                self.tool_call("exec", ident, custom=True)
+                self.tool_output(
+                    ident, f"Script running with cell ID {cell}{ending}", custom=True
+                )
+                self.assertIn(f"cell_hint={cell} ", self.recover())
+                self.emit(
+                    "response_item",
+                    type="function_call",
+                    name="wait",
+                    arguments=json.dumps({"cell_id": cell}),
+                    call_id="finish",
+                )
+                self.tool_output("finish", "finished")
+                self.assertNotIn(f"cell_hint={cell} ", self.recover())
+
+    def test_tool_short_interrupted_record(self) -> None:
+        with self.log.open("ab") as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"item_comp\n')
+        self.assertIn("Some records could not be verified", self.recover())
+
+    def test_interrupted_numeric_fields_preserve_recovery(self) -> None:
+        self.select(self.file)
+        self.tool_call("example", "call_demo")
+        prefix = (
+            self.log.read_bytes()
+            + b'{"type":"event_msg","payload":{"type":"token_count","used_percent":'
+        )
+        for tail in (
+            b"-",
+            b"1.",
+            b"-0.",
+            b"1e",
+            b"1.04e-",
+            b"-2E+",
+            b"3E",
+            b"1e+",
+            b"[0,-1.",
+        ):
+            for ending in (b"", b"\n", b"\r\n"):
+                with self.subTest(tail=tail, ending=ending):
+                    self.log.write_bytes(prefix + tail + ending)
+                    msg = self.recover()
+                    self.assertIn("call_demo unresolved", msg)
+                    self.assertIn(self.file.read_text(), msg)
+                    self.assertIn("Some records could not be verified", msg)
+                    self.assertLessEqual(len(msg.encode()), r.LIMIT)
+
+    def test_invalid_numbers_are_not_interrupted_records(self) -> None:
+        prefix = (
+            self.log.read_bytes()
+            + b'{"type":"event_msg","payload":{"type":"token_count","used_percent":'
+        )
+        for tail in (
+            b"01.",
+            b"1.2.",
+            b"1e3e+",
+            b"1. ",
+            b"1.e",
+            b"1e++",
+            b"--",
+            b"+",
+            b"1.2.3",
+        ):
+            with self.subTest(tail=tail):
+                self.log.write_bytes(prefix + tail + b"\n")
+                self.assertIn("Skill recovery unavailable", self.recover())
+
     def test_tool_catalog_error_is_independent(self) -> None:
         self.select(self.file)
         self.tool_call("exec", "call_1", custom=True)
