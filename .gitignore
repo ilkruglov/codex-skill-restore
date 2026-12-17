@@ -5,3 +5,5 @@ __pycache__/
 
 # Keep local work plans and session context out of published snapshots.
 /docs/plans/
+/docs/decisions.md
+/docs/decisions-archive.md

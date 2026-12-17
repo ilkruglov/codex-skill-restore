@@ -26,4 +26,7 @@ The plugin never changes these settings. Launch Codex without the override to us
 
 Плагин не меняет настройки окна. Для возврата к обычной конфигурации запустите Codex без параметра `-c`.
 
-[Development rules](../AGENTS.md) · [Design decisions](decisions.md)
+[Development rules](../AGENTS.md)
+
+The optional local log `decisions.md` stays outside Git.
+Необязательный журнал решений `decisions.md` хранится локально.
