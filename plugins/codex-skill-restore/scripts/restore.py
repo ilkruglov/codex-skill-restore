@@ -106,7 +106,9 @@ def related(path: Path, data: bytes, *, pinned: bool = False) -> str:
     """Only direct references within this skill. Never follow links recursively."""
     names = dict.fromkeys(reference_names(data.decode("utf-8")))
     parts = []
-    total = len(data)
+    # A native selection already supplied the body. Pin the attachments
+    # independently and charge only what each hook actually delivers.
+    total = 0
     for name in names:
         ref = path.parent / name
         if ref.resolve() != ref:
@@ -115,11 +117,17 @@ def related(path: Path, data: bytes, *, pinned: bool = False) -> str:
             raise SkillDenied("excluded reference path")
         contents = read(ref)
         total += len(contents)
-        if total > LIMIT:
-            if pinned:
-                raise SkillChanged("changed reference exceeds budget")
-            raise SkillTooLarge("over budget")
-        parts.append(f"\n\nRelated file {name}\n{contents.decode('utf-8')}")
+        # A bounded prefix of a large file may end mid-character.
+        if len(contents) <= LIMIT:
+            text = contents.decode("utf-8")
+            if total <= LIMIT:
+                parts.append(f"\n\nRelated file {name}\n{text}")
+        # Check every path and read even after overflow. A later error
+        # must not be mistaken for a size-only failure.
+    if total > LIMIT:
+        if pinned:
+            raise SkillChanged("changed reference exceeds budget")
+        raise SkillTooLarge("over budget")
     return "".join(parts)
 
 
@@ -137,8 +145,10 @@ def receipt(args: list[str]) -> str:
         data = read(path)
         try:
             snapshot = digest(related(path, data).encode())
+        except SkillTooLarge:
+            # The body has its own digest. Never attach files without a snapshot.
+            snapshot = "oversized"
         except (ValueError, OSError, RuntimeError):
-            # Keep the activation so a missing or oversized bundle is reported.
             snapshot = "unavailable"
         record = Skill(name, str(path), digest(data), snapshot)
     else:
@@ -242,7 +252,7 @@ def catalog(cwd: str) -> Catalog:
             rpc(
                 1,
                 "initialize",
-                {"clientInfo": {"name": "skill_restore", "version": "0.1.0"}},
+                {"clientInfo": {"name": "skill_restore", "version": "0.1.1"}},
             )
             rpc(0, "initialized", {})
             result = rpc(2, "skills/list", {"cwds": [cwd]})["data"][0]
@@ -311,7 +321,7 @@ def marker_script(raw: str) -> str:
 SHELL_PART = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|(?<![^\s;&|])#[^\n]*|\\\n|\\.""")
 
 
-def marker_commands(raw: str) -> list[list[str]]:
+def marker_commands(raw: str, *, replay: bool = False) -> list[list[str]]:
     if "restore.py" not in raw:
         return []
     try:
@@ -333,13 +343,28 @@ def marker_commands(raw: str) -> list[list[str]]:
                 script = next(lexer, None)
                 if script == "-I":
                     script = next(lexer, None)
-                if script != str(Path(__file__).resolve()):
-                    return commands
+                previous = script != str(Path(__file__).resolve())
+                if previous:
+                    # An earlier installation can require a fresh mark, never
+                    # authorize loading a skill or a new command.
+                    cache = (
+                        CODEX / "plugins/cache/codex-skill-restore/codex-skill-restore"
+                    )
+                    if (
+                        not replay
+                        or not script
+                        or not re.fullmatch(
+                            re.escape(str(cache))
+                            + r"/\d+\.\d+\.\d+/scripts/restore\.py",
+                            script,
+                        )
+                    ):
+                        return commands
                 op = next(lexer, "")
                 name = next(lexer, "")
                 if op not in ("use", "done") or not NAME.fullmatch(name):
                     return commands
-                args = [op, name]
+                args = ["prior-" + op if previous else op, name]
                 if op == "use":
                     args.append(next(lexer, ""))
                 tail = next(lexer, "")
@@ -814,7 +839,7 @@ def active_skills(changes: list[Skill], retracted: set[int]) -> dict[str, Skill]
                 active[item.name] = item
         else:
             active.pop(item.name, None)
-            if item.path:
+            if item.path or item.digest == "prior-version":
                 active[item.name] = item
     return active
 
@@ -932,10 +957,13 @@ def history(file: Path, sid: str) -> History:
             return
         begin = len(changes)
         for i, (args, proof) in enumerate(zip(commands, receipts)):
-            stamp = stamped(args, proof)
+            op = args[0].removeprefix("prior-")
+            stamp = stamped([op, *args[1:]], proof)
             if not stamp:
                 incomplete = True
                 break
+            if op != args[0]:
+                stamp = Skill(stamp.name, "", "prior-version")
             if direct is None:
                 # A negative count is a command that finished before stdout.
                 identity = (key.turn, proof)
@@ -1021,7 +1049,7 @@ def history(file: Path, sid: str) -> History:
             command = shell_script(item)
             if "restore.py" in command:
                 output = item.get("aggregated_output")
-                if commands := marker_commands(command):
+                if commands := marker_commands(command, replay=True):
                     register(
                         MarkerKey(
                             command,
@@ -1135,7 +1163,7 @@ def history(file: Path, sid: str) -> History:
                 incomplete |= any(n > 0 for n in outstanding.values())
                 outstanding.clear()
             script = marker_script(command) if executor else ""
-            if commands := marker_commands(script):
+            if commands := marker_commands(script, replay=True):
                 calls[p["call_id"]] = (script, commands, turn)
             elif ident := token(p.get("call_id")):
                 if executor and isinstance(command, str) and "restore.py" in command:
@@ -1303,6 +1331,9 @@ def check_project_header(data: bytes, name: str) -> None:
         raise SkillDenied("disabled or unavailable")
 
 
+OMITTED = "\nRelated files omitted (budget). Open and verify all required files before acting."
+
+
 def resolve(
     skill: Skill,
     source: Catalog,
@@ -1365,7 +1396,16 @@ def resolve(
             else ""
         )
         return text, notice
-    extra = related(path, data, pinned=skill.references != "unavailable")
+    # Only a known size failure at activation can authorize a body-only
+    # fallback. An old "unavailable" could also mean a missing file.
+    try:
+        extra = related(
+            path, data, pinned=skill.references not in {"unavailable", "oversized"}
+        )
+    except SkillTooLarge:
+        if skill.references == "oversized":
+            return text, OMITTED
+        raise SkillChanged("unverified references, repeat use") from None
     if digest(extra.encode()) != skill.references:
         raise SkillChanged("changed or unavailable reference")
     # Codex strips trailing whitespace from hook output, including a final LF.
@@ -1401,21 +1441,27 @@ def render(
     if source.broken:
         prefix += CATALOG_NOTICE
     used = len(prefix.encode())
-    kept: list[tuple[str, str]] = []
+    # Reserve bodies and mandatory notices before spending anything on references.
+    candidates: list[tuple[str, str, str, str]] = []
     warnings: list[str] = []
     paused = []
     for skill in reversed(active.values()):
         try:
             check_enabled(skill, rules)
+            if skill.digest == "prior-version":
+                raise ValueError(
+                    "previous plugin version: verify task status and repeat use or done"
+                )
             if not skill.path:
                 raise ValueError("awaiting reactivation")
             text, extra = resolve(skill, source, disabled, project, cwd)
-            block = f"\n\nActive skill {skill.name} ({skill.path}), restored for the current task only. Continue from the current step.\n<skill>\n{name_header(skill)}\n{text}\n</skill>{extra}"
-            size = len(block.encode())
-            if used + size > LIMIT:
-                raise SkillTooLarge("over budget")
-            kept.append((skill.name, block))
-            used += size
+            block = f"\n\nActive skill {skill.name} ({skill.path}), restored for the current task only. Continue from the current step.\n<skill>\n{name_header(skill)}\n{text}\n</skill>"
+            minimum = (
+                OMITTED
+                if skill.references and len(extra.encode()) > len(OMITTED.encode())
+                else extra
+            )
+            candidates.append((skill.name, block, minimum, extra))
         except (OSError, RuntimeError, UnicodeError):
             paused.append(skill.name)
             warnings.append(f"{skill.name}: unavailable")
@@ -1427,20 +1473,38 @@ def render(
         header = PAUSED + ", ".join(paused) + "\n"
         used += len(header.encode())
         prefix = header + prefix
-    notice = ""
-    while warnings:
-        notice = "\nNot restored (check before use): " + ", ".join(warnings)
-        if used + len(notice.encode()) <= LIMIT:
-            break
-        if not kept:
-            return (
-                prefix
-                + "\nRecovery budget exceeded. No skills restored. Check active skills before continuing."
-            )
-        name, block = kept.pop()
-        used -= len(block.encode())
-        warnings.append(f"{name}: over budget")
-    return prefix + "".join(block for _, block in kept) + notice
+    # Begin with a warning for each skipped skill. Replace it by a body
+    # only if the remaining warnings will still fit, even on the last byte.
+    heading = "\nNot restored (check before use): "
+    skipped = [f"{name}: over budget" for name, *_ in candidates]
+    count = len(warnings) + len(skipped)
+    remaining = LIMIT - used
+    if count:
+        remaining -= len((heading + ", ".join(warnings + skipped)).encode())
+    kept = []
+    for (_, block, minimum, extra), warning in zip(candidates, skipped):
+        refund = len(warning.encode()) + (len(heading) if count == 1 else 2)
+        cost = len((block + minimum).encode()) - refund
+        if cost > remaining:
+            warnings.append(warning)
+            continue
+        remaining -= cost
+        count -= 1
+        kept.append((block, minimum, extra))
+    if remaining < 0:
+        return (
+            prefix
+            + "\nRecovery budget exceeded. No skills restored. Check active skills before continuing."
+        )
+    notice = heading + ", ".join(warnings) if warnings else ""
+    parts = [prefix]
+    for block, minimum, extra in kept:
+        cost = len(extra.encode()) - len(minimum.encode())
+        if cost <= remaining:
+            minimum = extra
+            remaining -= cost
+        parts.extend((block, minimum))
+    return "".join(parts) + notice
 
 
 def name_header(skill: Skill) -> str:
@@ -1649,10 +1713,13 @@ def first_load(event: Json) -> str:
         if source.broken:
             note += CATALOG_NOTICE
         if native:
-            note += "\nThe selected skill is already present. Its verified related files follow."
+            note += "\nThe selected skill is already present."
         else:
             note += f"\n<skill>\n{name_header(skill)}\n{body}\n</skill>"
-        result = note + extra + "\nEnd of skill activation."
+        end = "\nEnd of skill activation."
+        result = note + extra + end
+        if extra and len(result.encode()) > LIMIT:
+            result = note + OMITTED + end
         return result if len(result.encode()) <= LIMIT else LOAD_TOO_LARGE
     except SkillDenied:
         return LOAD_DENIED

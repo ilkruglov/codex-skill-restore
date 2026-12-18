@@ -1,6 +1,6 @@
 {
   "name": "codex-skill-restore",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Load full skills on use in Codex CLI and recover active instructions and recent tool activity after compaction.",
   "interface": {
     "displayName": "Codex Skill Restore",

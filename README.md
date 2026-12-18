@@ -2,7 +2,7 @@
 
 [Русский](README.ru.md) · [MIT license](LICENSE)
 
-When the agent chooses a skill in Codex CLI and runs `use`, the plugin delivers the full `SKILL.md` and its related rules immediately. After compaction it restores active skills in the main chat and adds an index of recent tool calls.
+When the agent chooses a skill in Codex CLI and runs `use`, the plugin delivers the full `SKILL.md` immediately, with related rules when they fit. After compaction it restores active skills in the main chat and adds an index of recent tool calls.
 
 For example, you select a writing skill, then spend several turns revising a draft. After `/compact`, Codex receives the writing rules again. If the rules changed on disk, the plugin warns the agent and skips them until you or the agent activate the skill again.
 
@@ -21,7 +21,7 @@ To install from a checkout instead, run `codex plugin marketplace add "$PWD"` fr
 
 Open Codex, run `/hooks`, inspect and approve both commands for `codex-skill-restore`. **SessionStart** tells the agent how to mark skills and restores context. **PostToolUse** delivers instructions immediately after `use`. Start a new chat or resume one. Check trust again after updates.
 
-When an update changes the installation path, the hook can no longer recognize old `use` and `done` commands. In a resumed chat, ask the agent to mark the current skills and completed skills again.
+After an update, a confirmed `use` or `done` from another numbered version in the same default plugin cache puts that skill on hold. The hook asks the agent to verify the current task and repeat the appropriate command. Commands from unrelated locations are not accepted. Recheck the active skills if you moved the installation.
 
 **Trust only skills you have reviewed.** Codex receives restored files as additional developer context. Their contents become part of the conversation sent to the model and can remain in its local session log.
 
@@ -64,7 +64,8 @@ The agent uses `use` to record the hashes of direct local Markdown and text refe
 
 Use simple file names with letters, digits, spaces, underscores, dots or hyphens and a lowercase `.md` or `.txt` extension. Inline links also accept `%20` for spaces. Paths containing characters such as `+` or parentheses can be skipped without warning.
 
-- Each hook message has a [128 KiB UTF-8 budget](plugins/codex-skill-restore/scripts/restore.py#L26) for model-visible text including warnings. The JSON envelope is excluded. If the hook cannot verify a project `.claude` skill’s header within this limit, it skips the skill and warns the agent without requiring a new `use`. Newer activations have priority during recovery. Each skill and its recorded references fit together or are skipped together.
+- Each hook message has a [128 KiB UTF-8 budget](plugins/codex-skill-restore/scripts/restore.py#L26) for model-visible text including warnings. The JSON envelope is excluded. If the hook cannot verify a project `.claude` skill’s header within this limit, it skips the skill and warns the agent without requiring a new `use`. Recovery reserves space for complete skill bodies first, then adds whole sets of references. Newer activations go first in each pass.
+- Both standalone `use` and recovery warn when only the verified body fits. Open and verify the required files before acting. If the body and notice do not fit, the hook skips the skill. It never truncates a file. A library already over budget at activation has no reference snapshot. Run `use` again if it shrinks or if an older receipt could also mean a read error. Changed or missing pinned files still require reactivation.
 - Changed, missing or ambiguous sources trigger a warning. Review the files before reactivating the skill. System skills and symlinked paths are excluded.
 - Recovery depends on the local Codex session format. This plugin targets the main chat. A missing transcript prevents recovery. Ordinary file reads can still be truncated.
 

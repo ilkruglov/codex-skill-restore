@@ -646,6 +646,225 @@ class Recovery(unittest.TestCase):
         ref.symlink_to(ref.with_suffix(".old"))
         self.assertNotIn("ДОПОЛНЕНИЕ", self.recover())
 
+    def test_oversized_library_returns_verified_body_twice_then_done(self) -> None:
+        path = self.project_skill()
+        path.write_text(
+            path.read_text() + "See `references/a.md` and `references/b.md`.\n"
+        )
+        (path.parent / "references").mkdir()
+        (path.parent / "references/a.md").write_text("NEVER-PARTIAL")
+        ref = path.parent / "references/b.md"
+        ref.write_text("x" * r.LIMIT)
+        first = r.session(self.activation(path, "demo"))
+        for _ in range(2):
+            self.emit("compacted")
+            for out in (first, self.recover()):
+                self.assertEqual(out.count(path.read_text()), 1)
+                self.assertIn("Related files omitted", out)
+                self.assertNotIn("NEVER-PARTIAL", out)
+                self.assertLessEqual(len(out.encode()), r.LIMIT)
+        self.mark_project(path, "done")
+        self.assertNotIn("DEMO-ORIGINAL", self.recover())
+
+    def test_large_library_native_and_changed_source(self) -> None:
+        path = self.add("lib", "BODY-UNIQUE `references/r.md`")
+        ref = path.parent / "references/r.md"
+        ref.parent.mkdir()
+        ref.write_text("a" * r.LIMIT)
+        event = self.activation(path, "lib", native=True)
+        result = r.session(event)
+        self.assertIn("Related files omitted", result)
+        self.assertNotIn("BODY-UNIQUE", result)
+        self.assertIn("BODY-UNIQUE", self.recover())
+        self.rows[-1]["enabled"] = False
+        self.assertNotIn("BODY-UNIQUE", self.recover())
+        self.rows[-1]["enabled"] = True
+        path.write_text("DIFFERENT")
+        self.assertNotIn("DIFFERENT", self.recover())
+        self.assertIn("files changed", r.session(event))
+
+    def test_missing_reference_then_large_still_requires_use(self) -> None:
+        path = self.add("lib", "BODY-UNIQUE `references/r.md`")
+        event = self.activation(path, "lib")
+        ref = path.parent / "references/r.md"
+        ref.parent.mkdir()
+        ref.write_text("a" * r.LIMIT)
+        self.assertNotIn("BODY-UNIQUE", r.session(event))
+        self.assertIn("Reactivation required: lib", self.recover())
+        self.assertNotIn("BODY-UNIQUE", self.recover())
+        self.assertIn("BODY-UNIQUE", r.session(self.activation(path, "lib")))
+
+    def test_bodies_before_references_then_newest_complete_set(self) -> None:
+        for name in ("older", "newer"):
+            path = self.add(name, name + "-BODY `references/r.md`" + "x" * 25000)
+            ref = path.parent / "references/r.md"
+            ref.parent.mkdir()
+            ref.write_text(name + "-RULE" + "x" * 70000)
+            self.activation(path, name)
+        self.emit("compacted")
+        s = self.recover()
+        self.assertIn("older-BODY", s)
+        self.assertIn("newer-BODY", s)
+        self.assertIn("newer-RULE", s)
+        self.assertNotIn("older-RULE", s)
+        self.assertEqual(s.count("Related files omitted"), 1)
+        self.assertLessEqual(len(s.encode()), r.LIMIT)
+
+    def test_body_with_warning_must_fit_including_utf8(self) -> None:
+        path = self.add("lib", "START-LIB `references/r.md` END-LIB")
+        ref = path.parent / "references/r.md"
+        ref.parent.mkdir()
+        ref.write_text("z" * r.LIMIT)
+        before = r.session(self.activation(path, "lib"))
+        self.assertIn("START-LIB", before)
+        space = r.LIMIT - len(before.encode())
+        path.write_text(path.read_text() + "\u044f" * (space // 2) + "x" * (space % 2))
+        result = r.session(self.activation(path, "lib"))
+        self.assertIn("END-LIB", result)
+        self.assertEqual(len(result.encode()), r.LIMIT)
+        path.write_text(path.read_text() + "!")
+        result = r.session(self.activation(path, "lib"))
+        self.assertNotIn("START-LIB", result)
+        self.assertIn("128 KiB", result)
+
+    def test_missing_after_oversized_is_not_a_budget_fallback(self) -> None:
+        p = self.add("big", "BIG-SKILL `references/a.md` `references/b.md`")
+        refs = p.parent / "references"
+        refs.mkdir()
+        (refs / "a.md").write_bytes(b"x" * (r.LIMIT + 1))
+        self.assertNotIn("BIG-SKILL", r.session(self.activation(p, "big")))
+        self.assertIn("Reactivation required: big", self.recover())
+        (refs / "b.md").write_text("new")
+        self.assertNotIn("BIG-SKILL", self.recover())
+        self.assertIn("BIG-SKILL", r.session(self.activation(p, "big")))
+
+    def test_excluded_path_after_overflow_is_still_rejected(self) -> None:
+        p = self.add("big", "BIG-SKILL `references/a.md` `references/b.md`")
+        refs = p.parent / "references"
+        refs.mkdir()
+        (refs / "a.md").write_bytes(b"a" * (r.LIMIT + 1))
+        outside = self.home / "other.md"
+        outside.write_text("OUTSIDE")
+        (refs / "b.md").symlink_to(outside)
+        first = r.session(self.activation(p, "big"))
+        self.assertIn("not permitted", first)
+        after = self.recover()
+        self.assertIn("excluded reference", after)
+        for text in (first, after):
+            self.assertNotIn("BIG-SKILL", text)
+            self.assertNotIn("OUTSIDE", text)
+
+    def test_restore_reconsiders_smaller_skill_when_notice_displaces_newest(
+        self,
+    ) -> None:
+        tiny = self.add("tiny", "OLDER-BODY")
+        p = self.add("lib", "LIB-BODY `references/a.md`")
+        ref = p.parent / "references/a.md"
+        ref.parent.mkdir()
+        ref.write_bytes(b"z" * r.LIMIT)
+
+        def render(*paths: Path) -> str:
+            active = {}
+            for path in paths:
+                args = ["use", path.parent.name, str(path)]
+                active[args[1]] = r.stamped(args, r.receipt(args))
+            return r.render("context", active, r.Catalog(self.rows), set())
+
+        p.write_text(p.read_text() + "x" * (r.LIMIT - len(render(p).encode())))
+        self.assertEqual(len(render(p).encode()), r.LIMIT)
+        out = render(tiny, p)
+        self.assertIn("OLDER-BODY", out)
+        self.assertNotIn("LIB-BODY", out)
+        self.assertIn("lib: over budget", out)
+        self.assertLessEqual(len(out.encode()), r.LIMIT)
+
+    def test_upgrade_requires_new_mark_before_trusting_historical_commands(
+        self,
+    ) -> None:
+        name = "demo"
+        p = self.add(name, "BODY-MARK")
+        old = (
+            self.home
+            / "plugins/cache/codex-skill-restore/codex-skill-restore/0.1.0/scripts/restore.py"
+        )
+        for direct in (False, True):
+            for op in ("use", "done"):
+                if op == "done":
+                    self.select(p, name)
+                args = [op, name] + ([str(p)] if op == "use" else [])
+                with patch.object(r, "__file__", str(old)):
+                    if direct:
+                        self.emit(
+                            "response_item",
+                            type="function_call",
+                            name="exec_command",
+                            call_id="old-" + op,
+                            arguments=json.dumps({"cmd": marker_command(*args)}),
+                        )
+                        self.emit(
+                            "response_item",
+                            type="function_call_output",
+                            call_id="old-" + op,
+                            output=r.receipt(args) + "\n",
+                        )
+                    else:
+                        self.emit_command(marker_command(*args), r.receipt(args))
+                    self.emit("compacted")
+                    previous = self.recover()
+                    self.assertEqual("BODY-MARK" in previous, op == "use")
+                    self.emit_hook(previous)
+                self.emit("compacted")
+                for source in ("compact", "resume"):
+                    out = r.session(dict(self.event, source=source))
+                    self.assertNotIn("BODY-MARK", out)
+                    self.assertIn("previous plugin version", out)
+                self.activation(p, name)
+                self.assertIn("BODY-MARK", self.recover())
+                self.emit_command(
+                    marker_command("done", name), r.receipt(["done", name])
+                )
+                cleared = self.recover()
+                self.assertNotIn("BODY-MARK", cleared)
+                self.assertNotIn("previous plugin version", cleared)
+
+    def test_invalid_utf8_after_overflow_is_not_a_budget_fallback(self) -> None:
+        p = self.add("lib", "LIB-BODY `references/a.md` `references/b.md`")
+        ref = p.parent / "references"
+        ref.mkdir()
+        (ref / "a.md").write_bytes(b"x" * (r.LIMIT + 1))
+        (ref / "b.md").write_bytes(b"\xff")
+        first = r.session(self.activation(p, "lib"))
+        self.assertNotIn("LIB-BODY", first)
+        self.assertNotIn("LIB-BODY", self.recover())
+        self.assertIn("Reactivation required: lib", self.recover())
+
+    def test_partial_native_selection_still_needs_full_body(self) -> None:
+        p = self.add("lib", "LIB-BODY `references/a.md`" + "y" * 70000)
+        ref = p.parent / "references/a.md"
+        ref.parent.mkdir()
+        ref.write_text("REF-CHECK" + "x" * 70000)
+        with patch.object(Path, "read_text", return_value=p.read_text()[:8000]):
+            event = self.activation(p, "lib", native=True)
+        out = r.session(event)
+        self.assertIn(p.read_text(), out)
+        self.assertIn("Related files omitted", out)
+        self.assertNotIn("REF-CHECK", out)
+
+    def test_native_only_charges_for_delivered_text(self) -> None:
+        p = self.add("lib", "LIB-BODY `references/a.md`" + "y" * 7000)
+        ref = p.parent / "references/a.md"
+        ref.parent.mkdir()
+        ref.write_text("REF-CHECK" + "x" * 126000)
+        event = self.activation(p, "lib", native=True)
+        first = r.session(event)
+        self.assertIn(ref.read_text(), first)
+        self.assertNotIn("LIB-BODY", first)
+        self.assertLessEqual(len(first.encode()), r.LIMIT)
+        self.assertIn("Related files omitted", self.recover())
+        ref.write_text("CHANGED")
+        self.assertIn("files changed", r.session(event))
+        self.assertNotIn("LIB-BODY", self.recover())
+
     def test_reference_escape_and_budget(self) -> None:
         path = self.project_skill()
         ref = path.parent / "references/rules.md"
@@ -659,7 +878,9 @@ class Recovery(unittest.TestCase):
         self.mark_project(path)
         result = self.recover()
         self.assertLessEqual(len(result.encode()), r.LIMIT)
-        self.assertNotIn("DEMO-ORIGINAL", result)
+        self.assertIn("DEMO-ORIGINAL", result)
+        self.assertIn("Related files omitted", result)
+        self.assertNotIn("OUTSIDE", result)
         self.assertIn("budget", result)
 
     def test_old_delivery_after_upgrade(self) -> None:
