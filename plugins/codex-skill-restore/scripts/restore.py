@@ -6,6 +6,7 @@ import ast
 import base64
 import fcntl
 import hashlib
+import itertools
 import json
 import mmap
 import os
@@ -14,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import uuid
 from collections import Counter
@@ -24,6 +26,7 @@ from typing import Any, BinaryIO, NamedTuple
 HOME = Path.home()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").resolve()
 LIMIT = 128 * 1024
+WAIT = 8  # seconds for the plugins of the account, of the 15 a hook has
 NAME = re.compile(r"(?:[\w.-]+:)?[\w.-]+(?: +[\w.-]+)*")
 BLOCK = re.compile(
     r"<skill>\n<name>([^\n]+)</name>\n<path>([^\n]+)</path>\n(.*)\n</skill>", re.DOTALL
@@ -213,12 +216,28 @@ def skill_rules() -> list[tuple[str, bool]]:
     return rules
 
 
+def from_account(path: str) -> bool:
+    """Whether Codex installed the plugin of a skill from the user's account."""
+    return any(
+        os.path.isfile(folder / ".codex-remote-plugin-install.json")
+        for folder in Path(path).parents
+    )
+
+
+def unlisted(rows: list[Json], paths: list[str]) -> bool:
+    """A new server lists the plugins of the account all at once, a second or so
+    after it starts. Until then nothing is known about their skills."""
+    return any(map(from_account, paths)) and not any(
+        from_account(row["path"]) for row in rows
+    )
+
+
 class Catalog(NamedTuple):
     rows: list[Json]
     broken: frozenset[str] = frozenset()
 
 
-def catalog(cwd: str) -> Catalog:
+def catalog(cwd: str, paths: list[str]) -> Catalog:
     """Query the local catalog without creating a thread or invoking a model."""
     argv = ["codex"]
     if raw := skill_override():
@@ -232,7 +251,8 @@ def catalog(cwd: str) -> Catalog:
         text=True,
         encoding="utf-8",
     ) as proc:
-        timer = threading.Timer(7, proc.kill)
+        until = time.monotonic() + WAIT
+        timer = threading.Timer(WAIT + 2, proc.kill)
         timer.start()
         try:
 
@@ -252,11 +272,15 @@ def catalog(cwd: str) -> Catalog:
             rpc(
                 1,
                 "initialize",
-                {"clientInfo": {"name": "skill_restore", "version": "0.1.1"}},
+                {"clientInfo": {"name": "skill_restore", "version": "0.1.2"}},
             )
             rpc(0, "initialized", {})
-            result = rpc(2, "skills/list", {"cwds": [cwd]})["data"][0]
-            rows = result["skills"]
+            for i in itertools.count(2):
+                result = rpc(i, "skills/list", {"cwds": [cwd]})["data"][0]
+                rows = result["skills"]
+                if not unlisted(rows, paths) or time.monotonic() > until:
+                    break
+                time.sleep(0.2)
             broken = set()
             for error in result.get("errors") or ():
                 path = Path(error["path"])
@@ -1361,6 +1385,8 @@ def resolve(
         check_project_header(data, skill.name)
     else:
         if not candidates:
+            if unlisted(source.rows, [skill.path]):
+                raise ValueError("incomplete catalog")
             raise SkillDenied("disabled or unavailable")
         if len(candidates) > 1:
             raise SkillDenied("ambiguous source")
@@ -1704,7 +1730,7 @@ def first_load(event: Json) -> str:
     except RECOVERY_ERRORS:
         return LOAD_FAILED if standalone else ""
     try:
-        source = catalog(str(cwd))
+        source = catalog(str(cwd), [skill.path])
         check_enabled(skill, skill_rules())
         body, extra = resolve(skill, source, disabled, trusted_project(cwd), cwd)
         if native and not extra:
@@ -1755,7 +1781,9 @@ def session(event: Json) -> str:
                 prefix = render(
                     prefix,
                     state.active,
-                    catalog(event["cwd"]),
+                    catalog(
+                        event["cwd"], [skill.path for skill in state.active.values()]
+                    ),
                     state.disabled,
                     trusted_project(cwd),
                     cwd,

@@ -35,7 +35,7 @@ After an update, a confirmed `use` or `done` from another numbered version in th
 
 To test the first load, ask the agent to apply an installed skill by name without `$`. Look in the session log for a message from `Skill loaded` through `End of skill activation.` and compare it with the source file. You do not need to type marker commands or write a compaction prompt.
 
-The agent receives `python3 -I /path/to/restore.py use NAME /path/to/SKILL.md` with the installed script path. Immediate loading requires a standalone command. The hook checks commands after Bash calls and queries the skill catalog only for a confirmed `use`. The agent runs `done NAME` through the same script when finished. Quote names containing spaces.
+The agent receives `python3 -I /path/to/restore.py use NAME /path/to/SKILL.md` with the installed script path. Immediate loading requires a standalone command. The hook checks commands after Bash calls and queries the skill catalog only for a confirmed `use`. Codex lists the plugins of your OpenAI account shortly after it starts, and the hook waits up to 8 seconds for them. The agent runs `done NAME` through the same script when finished. Quote names containing spaces.
 
 Skills selected with `$` register automatically. If Codex has already supplied the exact file in full on the current turn since the last compaction or rollback, `use` adds only the related rules. Otherwise an explicit repeat of `use` reloads the skill. Reading a file alone does not register it.
 

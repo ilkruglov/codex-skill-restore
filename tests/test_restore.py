@@ -1,10 +1,12 @@
 import fcntl
+import itertools
 import json
 import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -47,13 +49,14 @@ class Recovery(unittest.TestCase):
         for attr, value in [
             ("HOME", self.home),
             ("CODEX", self.home),
-            ("catalog", lambda _cwd: r.Catalog(self.rows)),
+            ("catalog", lambda _cwd, _paths: r.Catalog(self.rows)),
         ]:
             m = patch.object(r, attr, value)
             m.start()
             self.addCleanup(m.stop)
         self.emit("session_meta", id="test")
         self.file = self.add("abc:long", "начало\n" + "ы" * 16000 + "\nконец\n")
+        self.account_mark = self.file.parents[3] / ".codex-remote-plugin-install.json"
 
     def emit(self, kind: str, **payload: object) -> None:
         with self.log.open("a") as f:
@@ -2109,6 +2112,105 @@ class Recovery(unittest.TestCase):
             ):
                 self.assertEqual("начало" in self.recover(), enabled)
 
+    def served(
+        self, event: dict[str, object], *lines: object, seconds: float = 0
+    ) -> str:
+        """Handle the event while the app-server says these lines, a list being
+        the rows of its next answer about the catalog, each after some seconds."""
+        clock = 0.0
+
+        def said() -> Iterator[str]:
+            nonlocal clock
+            ids = itertools.count(2)
+            for line in ({"id": 1, "result": {}}, *lines):
+                clock += seconds
+                if isinstance(line, list):
+                    line = {"id": next(ids), "result": {"data": [{"skills": line}]}}
+                yield json.dumps(line)
+
+        with (
+            patch.object(r, "catalog", self.actual_catalog),
+            patch.object(r.time, "monotonic", lambda: clock),
+            patch.object(r.time, "sleep"),
+            patch.object(subprocess, "Popen") as proc,
+        ):
+            proc.return_value.__enter__.return_value.stdout = said()
+            return r.session(event)
+
+    def test_account_plugins_listed_after_the_server_has_started(self) -> None:
+        # Codex 0.180: a new app-server lists the plugins of the account about a
+        # second later. Until then their skills are not known to be disabled.
+        personal = self.add("personal", "PERSONAL")
+        rows, early = self.rows, self.rows[1:]
+        other = dict(rows[0], name="abc:other", path=f"{self.file.parents[1]}/o/S.md")
+        notice = {"method": "skills/changed"}
+        for name, remote, lines, loaded in (
+            ("later", True, [early, notice, *[early] * 9, rows], True),
+            ("taken out", True, [early, [other, *early], rows], False),
+            ("not of the account", False, [early, rows], False),
+        ):
+            with self.subTest(name):
+                self.account_mark.write_text(
+                    "{}"
+                ) if remote else self.account_mark.unlink()
+                event = self.activation(self.file, "abc:long")
+                self.assertEqual("начало" in self.served(event, *lines), loaded)
+                self.select(personal, "personal")
+                self.emit("compacted")
+                restored = self.served(self.event, *lines)
+                self.assertEqual("начало" in restored, loaded)
+                self.assertIn("PERSONAL", restored)
+
+    def test_account_plugins_not_listed_in_time(self) -> None:
+        personal = self.add("personal", "PERSONAL")
+        self.account_mark.write_text("{}")
+        server = self.home / "bin/codex"
+        server.parent.mkdir()
+        result = {"data": [{"skills": self.rows[1:]}]}
+        server.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "for line in sys.stdin:\n"
+            "    call = json.loads(line)\n    if 'id' in call:\n"
+            f"        answer = {{'id': call['id'], 'result': {result!r}}}\n"
+            "        print(json.dumps(answer), flush=True)\n"
+        )
+        server.chmod(0o755)
+        event = self.activation(self.file, "abc:long")
+        with (
+            patch.object(r, "catalog", self.actual_catalog),
+            patch.object(r, "WAIT", 0.3),
+            patch.dict("os.environ", PATH=f"{server.parent}"),
+        ):
+            self.assertIn("verification failed", r.session(event))
+            self.select(personal, "personal")
+            self.emit("compacted")
+            restored = self.recover()
+        self.assertIn("PERSONAL", restored)
+        self.assertIn("abc:long: incomplete catalog", restored)
+        # Not refused, so the next recovery tries again.
+        self.emit_hook(restored)
+        self.emit("compacted")
+        self.assertIn("начало", self.recover())
+
+    def test_slow_start_counts_towards_the_wait(self) -> None:
+        # The timer that ends a hung server runs from its start, and killing it
+        # between two questions would lose the list for every skill.
+        self.select(self.add("personal", "PERSONAL"), "personal")
+        self.select(self.file)
+        self.emit("compacted")
+        self.account_mark.write_text("{}")
+        restored = self.served(self.event, self.rows[1:], seconds=r.WAIT * 0.6)
+        self.assertIn("PERSONAL", restored)
+
+    def test_unreadable_plugin_folder_keeps_the_other_skills(self) -> None:
+        self.select(self.add("personal", "PERSONAL"), "personal")
+        self.select(self.file)
+        self.emit("compacted")
+        folder = self.file.parents[3]
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o755)
+        self.assertIn("PERSONAL", self.served(self.event, self.rows[1:]))
+
     def test_catalog_receives_only_skill_overrides(self) -> None:
         flag = 'skills.config=[{name="demo",enabled=true}]'
         with (
@@ -2125,7 +2227,7 @@ class Recovery(unittest.TestCase):
                     ),
                 ]
             )
-            self.actual_catalog(str(self.home))
+            self.actual_catalog(str(self.home), [])
             argv = proc.call_args.args[0]
             self.assertIn(flag, argv)
             self.assertNotIn("other=123", argv)
@@ -2758,7 +2860,7 @@ class Recovery(unittest.TestCase):
                 ) as catalog:
                     result = r.session(event)
                     self.assertEqual("DEMO-ORIGINAL" in result, expected)
-                    catalog.assert_called_once_with(session)
+                    catalog.assert_called_once_with(session, [str(path)])
                 self.emit("compacted")
                 self.assertEqual("DEMO-ORIGINAL" in self.recover(), expected)
 
