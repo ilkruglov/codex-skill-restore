@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -2192,6 +2193,43 @@ class Recovery(unittest.TestCase):
         self.emit("compacted")
         self.assertIn("начало", self.recover())
 
+    def test_a_server_that_does_not_stop_is_killed(self) -> None:
+        # Neither a hung server behind a launcher nor one that is deaf to SIGTERM
+        # may hold the hook. One that leaves when its input ends is not waited for.
+        server = self.home / "bin/codex"
+        server.parent.mkdir()
+        launcher = (
+            "subprocess.run([sys.executable, '-c', 'import time; time.sleep(6)'])"
+        )
+        deaf = (
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "for line in sys.stdin:\n"
+            "    if 'id' in (call := json.loads(line)):\n"
+            "        result = {'data': [{'skills': []}]}\n"
+            "        print(json.dumps(dict(id=call['id'], result=result)), flush=True)\n"
+        )
+        for code, wait, answered in (
+            (launcher, -1, False),
+            (deaf + "time.sleep(6)\n", -1, True),
+            (deaf, r.WAIT, True),
+        ):
+            server.write_text(
+                f"#!{sys.executable}\nimport json, signal, subprocess, sys, time\n{code}"
+            )
+            server.chmod(0o755)
+            with (
+                self.subTest(answered=answered, wait=wait),
+                patch.object(r, "WAIT", wait),
+                patch.dict("os.environ", PATH=f"{server.parent}"),
+            ):
+                start = time.monotonic()
+                if answered:
+                    self.assertEqual(self.actual_catalog(str(self.home), []).rows, [])
+                else:
+                    with self.assertRaisesRegex(OSError, "catalog unavailable"):
+                        self.actual_catalog(str(self.home), [])
+                self.assertLess(time.monotonic() - start, 4)
+
     def test_slow_start_counts_towards_the_wait(self) -> None:
         # The timer that ends a hung server runs from its start, and killing it
         # between two questions would lose the list for every skill.
@@ -3308,9 +3346,11 @@ class Recovery(unittest.TestCase):
 
     def test_manifest(self) -> None:
         data = json.loads((PLUGIN / "hooks/hooks.json").read_text())
-        self.assertEqual(
-            data["hooks"]["SessionStart"][0]["hooks"][0]["additionalContextLimit"], 0
-        )
+        start = data["hooks"]["SessionStart"][0]["hooks"][0]
+        self.assertEqual(start["additionalContextLimit"], 0)
+        # Recovery reads the whole log: 1.9 GB took 3 to 5 seconds, on a busy
+        # machine up to 10.
+        self.assertEqual(start["timeout"], 60)
         self.assertEqual(
             r.session(dict(self.event, source="startup")).count("начало"), 0
         )

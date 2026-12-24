@@ -12,6 +12,7 @@ import mmap
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -20,13 +21,14 @@ import tomllib
 import uuid
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
 HOME = Path.home()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").resolve()
 LIMIT = 128 * 1024
-WAIT = 8  # seconds for the plugins of the account, of the 15 a hook has
+WAIT = 8  # seconds for the plugins of the account; the hook after a tool has 15
 NAME = re.compile(r"(?:[\w.-]+:)?[\w.-]+(?: +[\w.-]+)*")
 BLOCK = re.compile(
     r"<skill>\n<name>([^\n]+)</name>\n<path>([^\n]+)</path>\n(.*)\n</skill>", re.DOTALL
@@ -250,9 +252,11 @@ def catalog(cwd: str, paths: list[str]) -> Catalog:
         stderr=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
+        start_new_session=True,
     ) as proc:
         until = time.monotonic() + WAIT
-        timer = threading.Timer(WAIT + 2, proc.kill)
+        # `codex` may be a launcher: the server behind it has to go too.
+        timer = threading.Timer(WAIT + 2, os.killpg, (proc.pid, signal.SIGKILL))
         timer.start()
         try:
 
@@ -272,7 +276,7 @@ def catalog(cwd: str, paths: list[str]) -> Catalog:
             rpc(
                 1,
                 "initialize",
-                {"clientInfo": {"name": "skill_restore", "version": "0.1.2"}},
+                {"clientInfo": {"name": "skill_restore", "version": "0.1.3"}},
             )
             rpc(0, "initialized", {})
             for i in itertools.count(2):
@@ -289,8 +293,11 @@ def catalog(cwd: str, paths: list[str]) -> Catalog:
                 broken.add(str(path))
             return Catalog(rows, frozenset(broken))
         finally:
-            timer.cancel()
             proc.terminate()
+            with suppress(OSError):
+                proc.stdin.close()
+            proc.wait()
+            timer.cancel()
 
 
 def selected(part: Json) -> Skill | None:

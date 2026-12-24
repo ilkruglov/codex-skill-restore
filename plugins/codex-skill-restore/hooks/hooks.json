@@ -6,7 +6,7 @@
       "hooks": [{
         "type": "command",
         "command": "python3 -I \"${PLUGIN_ROOT}/scripts/restore.py\"",
-        "timeout": 15,
+        "timeout": 60,
         "additionalContextLimit": 0
       }]
     }],
