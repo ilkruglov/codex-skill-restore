@@ -29,7 +29,7 @@ HOME = Path.home()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").resolve()
 LIMIT = 128 * 1024
 WAIT = 8  # seconds for the plugins of the account; the hook after a tool has 15
-NAME = re.compile(r"(?:[\w.-]+:)?[\w.-]+(?: +[\w.-]+)*")
+NAME = re.compile(r"(?:[\w.+-]+:)?[\w.+-]+(?: +[\w.+-]+)*")
 BLOCK = re.compile(
     r"<skill>\n<name>([^\n]+)</name>\n<path>([^\n]+)</path>\n(.*)\n</skill>", re.DOTALL
 )
@@ -107,19 +107,19 @@ def reference_names(text: str) -> Iterator[str]:
             yield match["link"].replace("%20", " ")
 
 
-def related(path: Path, data: bytes, *, pinned: bool = False) -> str:
+def related(path: Path, data: bytes) -> str:
     """Only direct references within this skill. Never follow links recursively."""
     names = dict.fromkeys(reference_names(data.decode("utf-8")))
     parts = []
     # A native selection already supplied the body. Pin the attachments
     # independently and charge only what each hook actually delivers.
     total = 0
+    # The skill itself may be a link, its references may not lead elsewhere.
+    folder = path.parent.resolve()
     for name in names:
-        ref = path.parent / name
+        ref = folder / name
         if ref.resolve() != ref:
-            if pinned:
-                raise SkillChanged("changed reference path")
-            raise SkillDenied("excluded reference path")
+            raise SkillChanged("changed reference path")
         contents = read(ref)
         total += len(contents)
         # A bounded prefix of a large file may end mid-character.
@@ -130,8 +130,6 @@ def related(path: Path, data: bytes, *, pinned: bool = False) -> str:
         # Check every path and read even after overflow. A later error
         # must not be mistaken for a size-only failure.
     if total > LIMIT:
-        if pinned:
-            raise SkillChanged("changed reference exceeds budget")
         raise SkillTooLarge("over budget")
     return "".join(parts)
 
@@ -222,7 +220,7 @@ def from_account(path: str) -> bool:
     """Whether Codex installed the plugin of a skill from the user's account."""
     return any(
         os.path.isfile(folder / ".codex-remote-plugin-install.json")
-        for folder in Path(path).parents
+        for folder in Path(path).resolve().parents
     )
 
 
@@ -276,7 +274,7 @@ def catalog(cwd: str, paths: list[str]) -> Catalog:
             rpc(
                 1,
                 "initialize",
-                {"clientInfo": {"name": "skill_restore", "version": "0.1.3"}},
+                {"clientInfo": {"name": "skill_restore", "version": "0.1.4"}},
             )
             rpc(0, "initialized", {})
             for i in itertools.count(2):
@@ -1253,21 +1251,6 @@ def history(file: Path, sid: str) -> History:
     )
 
 
-def allowed(path: Path, plugin: str | None) -> bool:
-    if not path.is_absolute() or path.name != "SKILL.md" or path.resolve() != path:
-        return False
-    if plugin:
-        root = CODEX / "plugins/cache"
-        if not path.is_relative_to(root):
-            return False
-        parts = path.relative_to(root).parts
-        return len(parts) >= 5 and f"{parts[1]}@{parts[0]}" == plugin
-    return any(
-        path.is_relative_to(root) and path.relative_to(root).parts[0] != ".system"
-        for root in (CODEX / "skills", HOME / ".agents/skills")
-    )
-
-
 def worktree_owner(folder: Path) -> Path | None:
     """Require both Git's worktree pointer and the owner's matching back-link."""
     link = folder / ".git"
@@ -1314,20 +1297,18 @@ def trusted_project(cwd: Path) -> Path | None:
     return None
 
 
-def claude_source(skill: Skill, project: Path | None) -> bytes | None:
-    if (
-        not project
-        or not skill.references
-        or not re.fullmatch(r"[\w-][\w. -]*", skill.name)
-    ):
-        return None
-    path = project / ".claude/skills" / skill.name / "SKILL.md"
-    if str(path) != skill.path or path.resolve() != path:
-        return None
-    data = read(path)
-    if digest(data) != skill.digest:
-        raise SkillChanged("changed since activation")
-    return data
+def claude_source(skill: Skill, project: Path | None) -> bool:
+    """A project skill that Codex itself does not list."""
+    return bool(
+        project
+        and skill.references
+        and re.fullmatch(r"[\w+-][\w.+ -]*", skill.name)
+        and skill.path == str(project / ".claude/skills" / skill.name / "SKILL.md")
+        # The skills of a disabled plugin are not in the catalog at all.
+        and not Path(skill.path)
+        .resolve()
+        .is_relative_to((CODEX / "plugins/cache").resolve())
+    )
 
 
 def check_project_header(data: bytes, name: str) -> None:
@@ -1362,63 +1343,39 @@ def check_project_header(data: bytes, name: str) -> None:
         raise SkillDenied("disabled or unavailable")
 
 
-OMITTED = "\nRelated files omitted (budget). Open and verify all required files before acting."
+OMITTED = "\nRelated files omitted (budget or unreadable). Open and verify all required files before acting."
 
 
 def resolve(
-    skill: Skill,
-    source: Catalog,
-    disabled: set[str],
-    project: Path | None = None,
-    cwd: Path | None = None,
+    skill: Skill, source: Catalog, disabled: set[str], project: Path | None = None
 ) -> tuple[str, str]:
-    candidates = [
-        row
+    path = Path(skill.path)
+    # The catalog names the target of a link.
+    names = {skill.path, str(path.resolve())}
+    if names & source.broken:
+        raise SkillDenied("invalid SKILL.md")
+    # Codex decides what is installed: an enabled entry with this name and path,
+    # whatever its folder. A repository also has to be trusted.
+    enabled = {
+        str(row["path"])
         for row in source.rows
         if row.get("name") == skill.name
         and row.get("enabled") is True
         and row.get("pluginId") not in disabled
-    ]
-    path = Path(skill.path)
-    if skill.path in source.broken:
-        raise SkillDenied("invalid SKILL.md")
-    data = claude_source(skill, project)
-    if data is not None:
-        if candidates:
-            raise SkillDenied("ambiguous source")
-        if source.broken:
-            # This fallback depends on proving that the name is absent.
+        and (row.get("scope") != "repo" or project)
+    }
+    listed = names & enabled
+    if not listed:
+        if unlisted(source.rows, [skill.path]):
             raise ValueError("incomplete catalog")
+        known = any(str(row["path"]) in names for row in source.rows)
+        if known or not claude_source(skill, project):
+            raise SkillDenied("changed path" if enabled else "disabled or unavailable")
+    data = read(path)
+    if digest(data) != skill.digest:
+        raise SkillChanged("changed or incomplete at activation")
+    if not listed:
         check_project_header(data, skill.name)
-    else:
-        if not candidates:
-            if unlisted(source.rows, [skill.path]):
-                raise ValueError("incomplete catalog")
-            raise SkillDenied("disabled or unavailable")
-        if len(candidates) > 1:
-            raise SkillDenied("ambiguous source")
-        row = candidates[0]
-        plugin = row.get("pluginId")
-        if row.get("scope") == "repo":
-            valid = (
-                project is not None
-                and not plugin
-                and any(
-                    folder.is_relative_to(project)
-                    and (cwd or project).is_relative_to(folder)
-                    and path.is_relative_to(folder / ".agents/skills")
-                    for folder in path.parents
-                )
-                and path.name == "SKILL.md"
-                and path.resolve() == path
-            )
-        else:
-            valid = row.get("scope") == "user" and allowed(path, plugin)
-        if not valid or str(row["path"]) != skill.path:
-            raise SkillDenied("changed or excluded source")
-        data = read(path)
-        if digest(data) != skill.digest:
-            raise SkillChanged("changed or incomplete at activation")
     if len(data) > LIMIT:
         raise SkillTooLarge("over budget")
     text = data.decode("utf-8")
@@ -1429,16 +1386,13 @@ def resolve(
             else ""
         )
         return text, notice
-    # Only a known size failure at activation can authorize a body-only
-    # fallback. An old "unavailable" could also mean a missing file.
+    if skill.references in ("unavailable", "oversized"):
+        # They could not be pinned at activation. That never blocks the skill.
+        return text, OMITTED
     try:
-        extra = related(
-            path, data, pinned=skill.references not in {"unavailable", "oversized"}
-        )
+        extra = related(path, data)
     except SkillTooLarge:
-        if skill.references == "oversized":
-            return text, OMITTED
-        raise SkillChanged("unverified references, repeat use") from None
+        raise SkillChanged("changed reference exceeds budget") from None
     if digest(extra.encode()) != skill.references:
         raise SkillChanged("changed or unavailable reference")
     # Codex strips trailing whitespace from hook output, including a final LF.
@@ -1451,12 +1405,10 @@ CATALOG_NOTICE = (
 
 
 def check_enabled(skill: Skill, rules: list[tuple[str, bool]]) -> None:
+    # skill_rules() resolves links as well.
+    names = {skill.name, skill.path, str(Path(skill.path).resolve())}
     if not next(
-        (
-            enabled
-            for selector, enabled in reversed(rules)
-            if selector in (skill.name, skill.path)
-        ),
+        (enabled for selector, enabled in reversed(rules) if selector in names),
         True,
     ):
         raise SkillDenied("disabled by CLI")
@@ -1468,7 +1420,6 @@ def render(
     source: Catalog,
     disabled: set[str],
     project: Path | None = None,
-    cwd: Path | None = None,
 ) -> str:
     rules = skill_rules()
     if source.broken:
@@ -1487,7 +1438,7 @@ def render(
                 )
             if not skill.path:
                 raise ValueError("awaiting reactivation")
-            text, extra = resolve(skill, source, disabled, project, cwd)
+            text, extra = resolve(skill, source, disabled, project)
             block = f"\n\nActive skill {skill.name} ({skill.path}), restored for the current task only. Continue from the current step.\n<skill>\n{name_header(skill)}\n{text}\n</skill>"
             minimum = (
                 OMITTED
@@ -1580,7 +1531,7 @@ UNAVAILABLE = "\nSkill recovery unavailable. Check this session's active skills 
 
 
 LOAD_FAILED = "Skill not loaded: verification failed. Check the command, session log and catalog before using the skill."
-LOAD_DENIED = "Skill not loaded: source not permitted or ambiguous. Do not use it. Check skill settings and project trust."
+LOAD_DENIED = "Skill not loaded: not enabled in Codex under this name and path, or its project is not trusted. Take both from the list of available skills. Do not use a disabled skill."
 LOAD_CHANGED = "Skill not loaded: files changed or no longer match the snapshot. Review the files before reactivation."
 LOAD_TOO_LARGE = "Skill not loaded: exceeds 128 KiB. Read authorized files in small consecutive ranges through EOF, checking for gaps."
 LOAD_SEPARATELY = "Skill not loaded: run use as a standalone python3 -I command before relying on the skill."
@@ -1739,7 +1690,7 @@ def first_load(event: Json) -> str:
     try:
         source = catalog(str(cwd), [skill.path])
         check_enabled(skill, skill_rules())
-        body, extra = resolve(skill, source, disabled, trusted_project(cwd), cwd)
+        body, extra = resolve(skill, source, disabled, trusted_project(cwd))
         if native and not extra:
             return CATALOG_NOTICE.strip() if source.broken else ""
         note = "Skill loaded for the current task. Follow these instructions before acting."
@@ -1793,7 +1744,6 @@ def session(event: Json) -> str:
                     ),
                     state.disabled,
                     trusted_project(cwd),
-                    cwd,
                 )
             except RECOVERY_ERRORS:
                 # A partial delivery must not acknowledge this window. Keep the

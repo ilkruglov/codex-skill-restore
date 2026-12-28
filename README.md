@@ -41,7 +41,7 @@ Skills selected with `$` register automatically. If Codex has already supplied t
 
 The command receipt alone does not contain instructions. If the hook is unavailable or the bundle exceeds the budget, the agent is instructed to read authorized files in small consecutive ranges through EOF. Even when the first and last lines are visible, the middle may be missing. Recovery after compaction separately handles marker chains joined by `&&` and warns if only a prefix can be verified.
 
-The latest settings for the current turn determine the catalog and project trust. Changing a command’s `workdir` does not change the session project. A failure notice indicates what to check. Do not use an excluded or ambiguous source. Review changed files before reactivation. For technical failures check the command, log and catalog.
+The latest settings for the current turn determine the catalog and project trust. Changing a command’s `workdir` does not change the session project. A failure notice indicates what to check. Do not use a disabled skill. Review changed files before reactivation. For technical failures check the command, log and catalog.
 
 Even a trailing comment after `use` can prevent immediate loading. If the hook confirms such a marker from the log and receipt, it tells the agent to run `python3 -I` separately. During recovery after compaction, an unrecognized command mentioning `restore.py` with a receipt in its output, such as `cd … && python3 …`, triggers a warning and is skipped.
 
@@ -51,22 +51,21 @@ An early tool response alone causes no warning once the command is unambiguously
 
 | Source | Requirements |
 | --- | --- |
-| Personal skills | Enabled in the Codex catalog under `$CODEX_HOME/skills` or `~/.agents/skills`. |
-| Plugin skills | Enabled local files in the Codex plugin cache, matched against the catalog. |
-| Project `.agents/skills` | Trusted Git project and an enabled repository skill in the catalog. |
+| Personal, plugin, administrator and system skills | Enabled in the Codex catalog. The folder does not matter, links work. |
+| Project `.agents/skills` | The same, in a trusted Git project. |
 | Project `.claude/skills/NAME/SKILL.md` | Trusted Git project, explicit agent `use` and a simple front matter `name` matching the directory. |
 
 Set `trust_level = "trusted"` for the nearest Git root in `$CODEX_HOME/config.toml`. A linked Git worktree can use trust granted to the main repository. The hook verifies the link in both directions and reads skills from the current worktree. An explicit `untrusted` entry at the working directory, any ancestor within the project or the main repository takes precedence. Trusting the home directory alone is insufficient. The default Codex home is `~/.codex`.
 
-On Linux the hook forwards `-c skills.config=…` to the catalog when Codex launch arguments are visible through `/proc`. The last matching rule by name or absolute path takes precedence. Other clients may hide session settings. Use the Codex configuration for persistent exclusions. When a nonempty catalog reports errors for individual `SKILL.md` files, the hook warns the agent, skips those files and restores verified catalog entries. It defers `.claude/skills` until a later compaction with a complete catalog so it can rule out name conflicts. After a general catalog failure, recovery can retry on resume.
+On Linux the hook forwards `-c skills.config=…` to the catalog when Codex launch arguments are visible through `/proc`. The last matching rule by name or absolute path takes precedence. Other clients may hide session settings. Use the Codex configuration for persistent exclusions. When a nonempty catalog reports errors for individual `SKILL.md` files, the hook warns the agent, skips those files and restores verified catalog entries. After a general catalog failure, recovery can retry on resume.
 
-The agent uses `use` to record the hashes of direct local Markdown and text references, including for skills selected with `$`. Write paths such as `references/style.md` in backticks or as inline Markdown links. The plugin follows one level of links within the skill's own `references/` directory. Without that snapshot, a selected skill can still return with a warning about unverified references.
+The agent uses `use` to record the hashes of direct local Markdown and text references, including for skills selected with `$`. Write paths such as `references/style.md` in backticks or as inline Markdown links. The plugin follows one level of links within the skill's own `references/` directory. Without that snapshot, a selected skill can still return with a warning about unverified references. If the references cannot be recorded at activation - one is missing or unreadable, leads out of the skill, or the set is over budget - the skill itself still loads, and the agent is told to open them.
 
 Use simple file names with letters, digits, spaces, underscores, dots or hyphens and a lowercase `.md` or `.txt` extension. Inline links also accept `%20` for spaces. Paths containing characters such as `+` or parentheses can be skipped without warning.
 
 - Each hook message has a [128 KiB UTF-8 budget](plugins/codex-skill-restore/scripts/restore.py#L30) for model-visible text including warnings. The JSON envelope is excluded. If the hook cannot verify a project `.claude` skill’s header within this limit, it skips the skill and warns the agent without requiring a new `use`. Recovery reserves space for complete skill bodies first, then adds whole sets of references. Newer activations go first in each pass.
-- Both standalone `use` and recovery warn when only the verified body fits. Open and verify the required files before acting. If the body and notice do not fit, the hook skips the skill. It never truncates a file. A library already over budget at activation has no reference snapshot. Run `use` again if it shrinks or if an older receipt could also mean a read error. Changed or missing pinned files still require reactivation.
-- Changed, missing or ambiguous sources trigger a warning. Review the files before reactivating the skill. System skills and symlinked paths are excluded.
+- Both standalone `use` and recovery warn when only the verified body fits. Open and verify the required files before acting. If the body and notice do not fit, the hook skips the skill. It never truncates a file. Run `use` again once references that could not be recorded are available. Changed or missing pinned files still require reactivation.
+- A changed, missing or disabled source triggers a warning. Review the files before reactivating the skill. When several skills share a name, the path given to `use` decides, and only the last one activated returns after a compaction.
 - Recovery depends on the local Codex session format. This plugin targets the main chat. A missing transcript prevents recovery. Ordinary file reads can still be truncated.
 
 ## Tool activity after compaction

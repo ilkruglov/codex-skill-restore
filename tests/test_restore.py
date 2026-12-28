@@ -155,9 +155,8 @@ class Recovery(unittest.TestCase):
         self.rows[0]["enabled"] = False
         self.assertNotIn("начало", self.recover())
         self.rows[0]["enabled"] = True
-        self.rows.append(dict(self.rows[0], path=str(self.home / "other")))
-        self.assertNotIn("начало", self.recover())
-        self.assertIn("ambiguous", self.recover())
+        self.rows.insert(0, dict(self.rows[0], path=str(self.home / "other")))
+        self.assertIn("начало", self.recover())
 
     def test_per_turn_disabled(self) -> None:
         self.select(self.file)
@@ -170,9 +169,7 @@ class Recovery(unittest.TestCase):
         other.write_text("untrusted")
         self.select(other)
         self.assertNotIn("untrusted", self.recover())
-        self.rows[0]["path"] = str(other)
-        self.assertNotIn("untrusted", self.recover())
-        self.rows[0].update(pluginId=None, scope="repo")
+        self.rows[0].update(pluginId=None, scope="repo", path=str(other))
         self.assertNotIn("untrusted", self.recover())
 
     def test_personal_and_symlink(self) -> None:
@@ -182,7 +179,161 @@ class Recovery(unittest.TestCase):
         outside = self.home / "outside"
         path.rename(outside)
         path.symlink_to(outside)
-        self.assertNotIn("trusted text", self.recover())
+        self.assertIn("trusted text", self.recover())
+        outside.write_text("replaced text")
+        self.assertNotIn("replaced text", self.recover())
+
+    def installed(self, name: str, path: Path, scope: str = "user") -> str:
+        """List the file in the catalog, load it and recover it."""
+        if not path.exists():
+            path.parent.mkdir(parents=True)
+            path.write_text(f"BODY-{name}")
+        self.rows.append(
+            {"name": name, "enabled": True, "scope": scope, "path": str(path)}
+        )
+        return self.loads(name, path)
+
+    def loads(self, name: str, path: Path, notice: str = "") -> str:
+        loaded = r.session(self.activation(path, name))
+        self.emit("compacted")
+        recovered = self.recover()
+        for text in (loaded, recovered):
+            self.assertIn(path.read_text(), text)
+            self.assertIn(notice, text)
+        return loaded + recovered
+
+    def refused(self, name: str, path: Path) -> None:
+        self.assertIn("not enabled", r.session(self.activation(path, name)))
+        self.emit("compacted")
+        self.assertNotIn(path.read_text(), self.recover())
+
+    def test_catalog_decides_what_is_installed(self) -> None:
+        # The skills that come with Codex were refused by their folder.
+        self.installed(
+            "imagegen", self.home / "skills/.system/imagegen/SKILL.md", "system"
+        )
+        self.installed("company", self.home / "etc/skills/company/SKILL.md", "admin")
+
+    def test_linked_skill_loads_with_its_references(self) -> None:
+        real = self.home / "elsewhere/linked"
+        (real / "references").mkdir(parents=True)
+        (real / "SKILL.md").write_text("LINKED `references/rule.md`")
+        (real / "references/rule.md").write_text("LINKED-RULE")
+        link = self.home / "skills/linked"
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(real)
+        result = self.installed("linked", link / "SKILL.md")
+        self.assertEqual(result.count("LINKED-RULE"), 2)
+
+    def test_path_tells_skills_of_one_name_apart(self) -> None:
+        self.installed("demo", self.home / "skills/demo/SKILL.md")
+        other = self.home / "skills/other/SKILL.md"
+        other.parent.mkdir()
+        other.write_text("SECOND")
+        self.assertNotIn("BODY-demo", self.installed("demo", other))
+        self.rows.reverse()
+        self.loads("demo", other)
+        self.rows = [row for row in self.rows if row["path"] != str(other)]
+        self.refused("demo", other)
+
+    def test_linked_project_skill_needs_trust_only(self) -> None:
+        real = self.project_skill()
+        link = real.parents[3] / ".agents/skills"
+        link.parent.mkdir()
+        link.symlink_to(real.parents[1])
+        for path in (link / "demo/SKILL.md", real):
+            with self.subTest(path=path):
+                self.installed("demo", path, "repo")
+        # The other way round, for a skill only the project's .claude folder names.
+        self.rows.clear()
+        moved = real.parent.rename(self.home / "demo")
+        real.parent.symlink_to(moved)
+        self.loads("demo", real)
+        (self.home / "config.toml").write_text("")
+        self.refused("demo", real)
+
+    def test_link_does_not_revive_a_disabled_skill(self) -> None:
+        link = self.project_skill()
+        target = link.parents[3] / ".agents/skills/demo"
+        target.parent.mkdir(parents=True)
+        link.parent.rename(target)
+        link.parent.symlink_to(target)
+        self.installed("demo", target / "SKILL.md", "repo")
+        self.loads("demo", link)
+        self.rows[-1]["enabled"] = False
+        self.refused("demo", link)
+        self.rows.clear()
+        self.loads("demo", link)
+        rule = f'[{{path="{link}",enabled=false}}]'
+        with patch.object(r, "skill_override", return_value=rule):
+            self.refused("demo", link)
+
+    def test_trusted_project_may_link_to_a_folder_above_it(self) -> None:
+        # The catalog names the target: a folder that several projects share.
+        root = self.home / "work/project"
+        (root / ".git").mkdir(parents=True)
+        self.event["cwd"] = str(root)
+        config = self.home / "config.toml"
+        config.write_text(f'[projects."{root}"]\ntrust_level="trusted"\n')
+        shared = self.home / "work/.agents/skills"
+        (root / ".agents").mkdir()
+        (root / ".agents/skills").symlink_to(shared)
+        self.installed("common", shared / "common/SKILL.md", "repo")
+        self.loads("common", root / ".agents/skills/common/SKILL.md")
+        config.write_text("")
+        self.refused("common", shared / "common/SKILL.md")
+
+    def test_catalog_entry_needs_no_header_check(self) -> None:
+        path = self.project_skill()
+        path.write_text("---\nname: demo # sample\n---\nDEMO")
+        self.refused("demo", path)
+        self.installed("demo", path, "repo")
+
+    def test_name_with_a_plus(self) -> None:
+        self.installed("C++", self.home / "skills/cpp/SKILL.md")
+        path = self.project_skill()
+        for name in ("D++", "+x"):
+            path = path.parent.rename(path.parents[1] / name) / "SKILL.md"
+            path.write_text(f"---\nname: {name}\n---\nPROJECT")
+            self.loads(name, path)
+
+    def test_link_to_a_plugin_skill_does_not_replace_the_catalog(self) -> None:
+        link = self.project_skill()
+        self.file.write_bytes(link.read_bytes())
+        link.unlink()
+        link.symlink_to(self.file)
+        self.rows.clear()  # A disabled plugin.
+        self.refused("demo", link)
+        plugins = self.home / "plugins"
+        plugins.rename(self.home / "disk")
+        plugins.symlink_to(self.home / "disk")
+        self.refused("demo", link)
+        self.account_mark.write_text("{}")  # A plugin that is not listed yet.
+        result = r.session(self.activation(link, "demo"))
+        self.assertIn("verification failed", result)
+
+    def test_unreadable_reference_does_not_block_the_skill(self) -> None:
+        for name, large, rule in (
+            ("missing", b"SMALL", None),
+            ("invalid", b"SMALL", b"\xffPRIVATE"),
+            ("missing-after-large", b"x" * (r.LIMIT + 1), None),
+        ):
+            body = f"BODY-{name} `references/large.md` `references/rule.md`"
+            path = self.add(name, body)
+            refs = path.parent / "references"
+            refs.mkdir()
+            (refs / "large.md").write_bytes(large)
+            if rule:
+                (refs / "rule.md").write_bytes(rule)
+            with self.subTest(reference=name):
+                result = self.loads(name, path, "Related files omitted")
+                for text in ("SMALL", "PRIVATE", "xxx"):
+                    self.assertNotIn(text, result)
+                # A file that appears later is not taken for a verified one.
+                (refs / "rule.md").write_text("LATER")
+                result = self.recover()
+                self.assertIn(body, result)
+                self.assertNotIn("LATER", result)
 
     def test_limit(self) -> None:
         self.select(self.file)
@@ -267,10 +418,10 @@ class Recovery(unittest.TestCase):
 
     def test_rejection_needs_reactivation(self) -> None:
         self.select(self.file)
-        self.rows.append(self.rows[0].copy())
+        self.rows[0]["enabled"] = False
         output = self.recover()
-        self.assertIn("ambiguous", output)
-        self.rows.pop()
+        self.assertIn("disabled or unavailable", output)
+        self.rows[0]["enabled"] = True
         for _ in range(2):
             self.emit_hook(output)
             self.emit("compacted", replacement_history=[])
@@ -619,7 +770,7 @@ class Recovery(unittest.TestCase):
         self.mark_project(path)
         self.assertIn("DEMO-ORIGINAL", self.recover())
         self.add("demo", "collision")
-        self.assertIn("ambiguous", self.recover())
+        self.assertIn("DEMO-ORIGINAL", self.recover())
         self.rows.pop()
         path.write_text(path.read_text().replace("name: demo", "name: other"))
         self.mark_project(path)
@@ -687,17 +838,6 @@ class Recovery(unittest.TestCase):
         self.assertNotIn("DIFFERENT", self.recover())
         self.assertIn("files changed", r.session(event))
 
-    def test_missing_reference_then_large_still_requires_use(self) -> None:
-        path = self.add("lib", "BODY-UNIQUE `references/r.md`")
-        event = self.activation(path, "lib")
-        ref = path.parent / "references/r.md"
-        ref.parent.mkdir()
-        ref.write_text("a" * r.LIMIT)
-        self.assertNotIn("BODY-UNIQUE", r.session(event))
-        self.assertIn("Reactivation required: lib", self.recover())
-        self.assertNotIn("BODY-UNIQUE", self.recover())
-        self.assertIn("BODY-UNIQUE", r.session(self.activation(path, "lib")))
-
     def test_bodies_before_references_then_newest_complete_set(self) -> None:
         for name in ("older", "newer"):
             path = self.add(name, name + "-BODY `references/r.md`" + "x" * 25000)
@@ -731,18 +871,7 @@ class Recovery(unittest.TestCase):
         self.assertNotIn("START-LIB", result)
         self.assertIn("128 KiB", result)
 
-    def test_missing_after_oversized_is_not_a_budget_fallback(self) -> None:
-        p = self.add("big", "BIG-SKILL `references/a.md` `references/b.md`")
-        refs = p.parent / "references"
-        refs.mkdir()
-        (refs / "a.md").write_bytes(b"x" * (r.LIMIT + 1))
-        self.assertNotIn("BIG-SKILL", r.session(self.activation(p, "big")))
-        self.assertIn("Reactivation required: big", self.recover())
-        (refs / "b.md").write_text("new")
-        self.assertNotIn("BIG-SKILL", self.recover())
-        self.assertIn("BIG-SKILL", r.session(self.activation(p, "big")))
-
-    def test_excluded_path_after_overflow_is_still_rejected(self) -> None:
+    def test_reference_outside_the_skill_is_never_attached(self) -> None:
         p = self.add("big", "BIG-SKILL `references/a.md` `references/b.md`")
         refs = p.parent / "references"
         refs.mkdir()
@@ -751,11 +880,9 @@ class Recovery(unittest.TestCase):
         outside.write_text("OUTSIDE")
         (refs / "b.md").symlink_to(outside)
         first = r.session(self.activation(p, "big"))
-        self.assertIn("not permitted", first)
-        after = self.recover()
-        self.assertIn("excluded reference", after)
-        for text in (first, after):
-            self.assertNotIn("BIG-SKILL", text)
+        for text in (first, self.recover()):
+            self.assertIn("BIG-SKILL", text)
+            self.assertIn("Related files omitted", text)
             self.assertNotIn("OUTSIDE", text)
 
     def test_restore_reconsiders_smaller_skill_when_notice_displaces_newest(
@@ -830,17 +957,6 @@ class Recovery(unittest.TestCase):
                 cleared = self.recover()
                 self.assertNotIn("BODY-MARK", cleared)
                 self.assertNotIn("previous plugin version", cleared)
-
-    def test_invalid_utf8_after_overflow_is_not_a_budget_fallback(self) -> None:
-        p = self.add("lib", "LIB-BODY `references/a.md` `references/b.md`")
-        ref = p.parent / "references"
-        ref.mkdir()
-        (ref / "a.md").write_bytes(b"x" * (r.LIMIT + 1))
-        (ref / "b.md").write_bytes(b"\xff")
-        first = r.session(self.activation(p, "lib"))
-        self.assertNotIn("LIB-BODY", first)
-        self.assertNotIn("LIB-BODY", self.recover())
-        self.assertIn("Reactivation required: lib", self.recover())
 
     def test_partial_native_selection_still_needs_full_body(self) -> None:
         p = self.add("lib", "LIB-BODY `references/a.md`" + "y" * 70000)
@@ -1062,6 +1178,7 @@ class Recovery(unittest.TestCase):
         self.select(nested, "demo")
         self.assertIn("DEMO-ORIGINAL", self.recover())
         self.event["cwd"] = str(self.home / "repo/other")
+        self.rows.pop()  # Codex lists the folders from the working one up.
         self.assertNotIn("DEMO-ORIGINAL", self.recover())
 
     def test_quoted_and_tabbed_indirect_done(self) -> None:
@@ -1829,9 +1946,8 @@ class Recovery(unittest.TestCase):
         self.emit("compacted")
         result = self.catalog_response("/PRIVATE/bad/SKILL.md")
         self.assertIn("начало", result)
-        self.assertNotIn("DEMO-ORIGINAL", result)
+        self.assertIn("DEMO-ORIGINAL", result)
         self.assertIn("Codex could not load one or more SKILL.md files", result)
-        self.assertIn("incomplete catalog", result)
         self.assertNotIn("PRIVATE", result)
         self.assertIn("pending in_progress", result)
         self.assertLessEqual(len(result.encode()), r.LIMIT)
@@ -2908,7 +3024,7 @@ class Recovery(unittest.TestCase):
             {"name": "demo", "enabled": True, "scope": "repo", "path": str(path)}
         )
         event = self.activation(path, "demo", settings={"cwd": str(self.home)})
-        self.assertIn("not permitted", r.session(event))
+        self.assertIn("not enabled", r.session(event))
         for settings in ({}, {"cwd": "relative"}, {"cwd": ""}):
             with self.subTest(settings=settings):
                 event = self.activation(path, "demo", settings=settings)
@@ -2928,7 +3044,7 @@ class Recovery(unittest.TestCase):
             native=True,
             settings=dict(latest, disabled_plugin_ids=["abc@m"]),
         )
-        self.assertIn("not permitted", r.session(event))
+        self.assertIn("not enabled", r.session(event))
         for kind in ("compacted", "thread_rolled_back", "task_started"):
             with self.subTest(boundary=kind):
                 self.select(self.file)
@@ -2968,15 +3084,8 @@ class Recovery(unittest.TestCase):
         self.emit("compacted")
         self.assertIn("personal: changed", self.recover())
 
-        event = self.activation(path, "personal")
-        result = r.session(event)
-        self.assertIn("not permitted", result)
+        result = self.loads("personal", path, "Related files omitted")
         self.assertNotIn("ORIGINAL-RULE", result)
-        self.emit("compacted")
-        result = self.recover()
-        self.assertIn("personal: excluded reference", result)
-        self.assertNotIn("ORIGINAL-RULE", result)
-        self.assertIn("Reactivation required: personal", result)
 
     def test_project_header_truncated_at_read_limit(self) -> None:
         path = self.project_skill()
@@ -3005,20 +3114,6 @@ class Recovery(unittest.TestCase):
                     self.assertNotIn("description:", result)
                     self.emit_hook(result)
                     self.emit("compacted")
-
-    def test_project_header_truncation_preserves_catalog_checks(self) -> None:
-        path = self.project_skill()
-        path.write_text("---\nname: demo\ndescription: " + "x" * r.LIMIT + "\n---\n")
-        other = self.add("demo", "OTHER")
-        event = self.activation(path, "demo")
-        self.assertIn("not permitted", r.session(event))
-        self.rows.pop()
-        with patch.object(
-            r, "catalog", return_value=r.Catalog(self.rows, frozenset({str(other)}))
-        ):
-            self.assertIn("verification failed", r.session(event))
-            self.emit("compacted")
-            self.assertIn("demo: incomplete catalog", self.recover())
 
     def test_project_header_complete_at_read_limit(self) -> None:
         path = self.project_skill()
@@ -3060,7 +3155,7 @@ class Recovery(unittest.TestCase):
     def test_project_header_missing_terminator_in_small_file(self) -> None:
         path = self.project_skill()
         path.write_text("---\nname: demo\nPRIVATE")
-        self.assertIn("not permitted", r.session(self.activation(path, "demo")))
+        self.assertIn("not enabled", r.session(self.activation(path, "demo")))
         self.emit("compacted")
         self.assertIn("Reactivation required: demo", self.recover())
 
@@ -3070,9 +3165,9 @@ class Recovery(unittest.TestCase):
         other = self.add("demo", "OTHER")
         collision = self.rows.pop()
         for case, reason, notice in (
-            ("collision", "ambiguous source", "not permitted"),
-            ("name", "disabled or unavailable", "not permitted"),
-            ("partial", "incomplete catalog", "verification failed"),
+            ("collision", "over budget", "exceeds 128 KiB"),
+            ("name", "disabled or unavailable", "not enabled"),
+            ("partial", "over budget", "exceeds 128 KiB"),
         ):
             with self.subTest(case=case):
                 text = (
@@ -3092,7 +3187,7 @@ class Recovery(unittest.TestCase):
                     recovery = self.recover()
                     self.assertIn(f"demo: {reason}", recovery)
                     self.assertEqual(
-                        "Reactivation required: demo" in recovery, case != "partial"
+                        "Reactivation required: demo" in recovery, case == "name"
                     )
                     self.assertNotIn("DEMO-ORIGINAL", recovery)
 
@@ -3164,7 +3259,7 @@ class Recovery(unittest.TestCase):
     def test_first_load_reports_failure_category(self) -> None:
         event = self.activation(self.file, "abc:long")
         self.rows[0]["enabled"] = False
-        self.assertIn("not permitted", r.session(event))
+        self.assertIn("not enabled", r.session(event))
         self.rows[0]["enabled"] = True
         with patch.object(r, "catalog", side_effect=OSError("PRIVATE")):
             result = r.session(event)
