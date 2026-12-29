@@ -1,7 +1,9 @@
 import fcntl
 import itertools
 import json
+import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -334,6 +336,239 @@ class Recovery(unittest.TestCase):
                 result = self.recover()
                 self.assertIn(body, result)
                 self.assertNotIn("LATER", result)
+
+    def busy_log(self) -> None:
+        """Skills used, ended and paused, tools, a rollback and a compaction."""
+        demo = self.home / "repo/.claude/skills/demo/SKILL.md"
+        if not demo.exists():
+            self.project_skill()
+        self.tool_call("early", "in_progress")
+        self.select(self.file)
+        self.mark_project(demo)
+        self.emit("turn_context", disabled_plugin_ids=["other@m"])
+        self.emit("event_msg", type="task_started", turn_id="second")
+        self.user_turn()
+        self.mark_project(demo, "done")
+        self.tool_call("late", "completed")
+        self.emit("event_msg", type="thread_rolled_back", num_turns=1)
+        self.emit("compacted", window_id="w1")
+        self.emit_hook(self.recover())
+        self.user_turn()
+        self.tool_call("last", "in_progress")
+
+    def user_turn(self) -> None:
+        self.emit(
+            "response_item",
+            type="message",
+            role="user",
+            content=[{"text": "next"}],
+            internal_chat_message_metadata_passthrough={
+                "content_item_kinds": ["user.text"]
+            },
+        )
+
+    def reads(self) -> tuple[r.History, int]:
+        """The history and the place in the log where its reading began."""
+        starts = []
+        original = r.log_lines
+
+        def log_lines(file: Path, end: int | None, start: int = 0) -> object:
+            starts.append(start)
+            return original(file, end, start)
+
+        with (
+            patch.object(r, "log_lines", log_lines),
+            patch.object(r, "SLOW", -1),
+            patch.dict("os.environ", {"PLUGIN_DATA": str(self.home / "data")}),
+        ):
+            return r.history(self.log, "test"), starts[-1]
+
+    def test_reading_goes_on_from_any_place(self) -> None:
+        self.busy_log()
+        whole = self.log.read_bytes()
+        expected = r.history(self.log, "test")
+        self.assertIn("demo", expected.active)
+        places = [i + 1 for i, byte in enumerate(whole) if byte == 10]
+        # Also in the middle of the last record: Codex is still writing it.
+        for cut in (*places[1:-1], places[-1] - 9):
+            with self.subTest(cut=cut):
+                shutil.rmtree(self.home / "data", ignore_errors=True)
+                self.log.write_bytes(whole[:cut])
+                self.assertEqual(self.reads()[1], 0)
+                self.log.write_bytes(whole)
+                history, start = self.reads()
+                self.assertEqual(start, cut if cut in places else places[-2])
+                self.assertEqual(history, expected)
+
+    def test_changed_log_or_plugin_is_read_from_the_start(self) -> None:
+        self.busy_log()
+        self.reads()
+        self.assertGreater(self.reads()[1], 0)
+        copy = self.home / "copy.py"
+        shutil.copy(r.__file__, copy)
+        with patch.object(r, "__file__", str(copy)):
+            self.assertEqual(self.reads()[1], 0)
+            self.assertGreater(self.reads()[1], 0)
+            copy.write_text(copy.read_text() + "# updated")
+            self.assertEqual(self.reads()[1], 0)
+        self.reads()
+        saved = self.saved_file()
+        good = saved.read_bytes()
+        for damage in (b"", b"[]", b"{", good[:-1], good.replace(b"demo", b"omed")):
+            saved.write_bytes(damage)
+            self.assertEqual(self.reads()[1], 0)
+        self.log.write_bytes(self.log.read_bytes().replace(b"last", b"LAST"))
+        self.assertEqual(self.reads()[1], 0)
+
+    def test_out_of_time_reports_and_goes_on_next_time(self) -> None:
+        self.busy_log()
+        expected = r.history(self.log, "test")
+        with (
+            patch.object(r, "GIVE_UP", -1),
+            patch.dict("os.environ", {"PLUGIN_DATA": str(self.home / "data")}),
+        ):
+            result = self.recover()
+            self.assertIn(r.FOCUS_HEADER, result)
+            self.assertIn("Skill recovery unavailable", result)
+            first = self.saved_place()
+            self.recover()
+            self.assertGreater(self.saved_place(), first)
+        history, start = self.reads()
+        self.assertGreater(start, 0)
+        self.assertEqual(history, expected)
+        # The skills are still owed to the chat.
+        self.event["source"] = "resume"
+        self.assertNotIn("DEMO", self.recover())
+        self.emit("compacted")
+        self.emit_hook(result)
+        self.assertIn("DEMO", self.recover())
+
+    def test_reading_goes_on_in_the_log_before_a_revert(self) -> None:
+        self.busy_log()
+        self.revert(1)
+        self.busy_log()
+        self.revert(2)
+        self.busy_log()
+        expected = r.history(self.log, "test")
+        places = []
+        with patch.dict("os.environ", {"PLUGIN_DATA": str(self.home / "data")}):
+            while True:
+                with patch.object(r, "GIVE_UP", -1):
+                    if "Skill recovery unavailable" not in self.recover():
+                        break
+                place = self.reached()
+                self.assertNotIn(place, places)
+                places.append(place)
+                saved = self.saved_file()
+                kept = saved.read_bytes()
+                self.assertEqual(self.reads(), (expected, place[1]))
+                saved.write_bytes(kept)
+        self.assertEqual(len({name for name, _ in places}), 3)
+
+    def revert(self, number: int) -> None:
+        ident = str(UUID(int=number))
+        end = self.log.stat().st_size
+        self.emit("compacted")
+        self.log.rename(self.log.parent / f"rollout-date-{ident}.jsonl")
+        base = {"thread_id": ident, "end_byte_offset": end}
+        self.emit("session_meta", id="test", history_base=base)
+
+    def test_place_is_kept_while_it_is_used(self) -> None:
+        self.busy_log()
+        self.reads()
+        saved = self.saved_file()
+        month = time.time() - 31 * 86400
+        foreign = self.home / "data/notes.json"
+        unused = saved.with_name("unused.json1")
+        for file in (saved, foreign, unused):
+            file.touch()
+            os.utime(file, (month, month))
+        # Another hook has just removed this one.
+        saved.with_name("gone.json1").symlink_to("missing")
+        with patch.dict("os.environ", {"PLUGIN_DATA": str(self.home / "data")}):
+            self.recover()
+        self.assertGreater(saved.stat().st_mtime, month + 86400)
+        place = self.saved_place()
+        self.user_turn()
+        self.reads()
+        self.assertGreater(self.saved_place(), place)
+        saved.with_name("gone.json1").unlink()
+        self.reads()
+        self.assertTrue(foreign.exists())
+        self.assertFalse(unused.exists())
+
+    def test_place_is_small_and_without_other_commands(self) -> None:
+        command = marker_command("done", "abc:long") + " && echo PRIVATE"
+        for i in range(200):
+            self.emit("event_msg", type="task_started", turn_id=str(i))
+            self.user_turn()
+            self.marker_result(command, r.receipt(["done", "abc:long"]))
+        self.marker_call(command)
+        self.reads()
+        saved = self.saved_file().read_text()
+        self.assertNotIn("PRIVATE", saved)
+        self.assertLess(len(saved), 2 * self.log.stat().st_size)
+
+    def marker_call(self, command: str) -> None:
+        call = {"call_id": "m", "name": "exec_command"}
+        arguments = json.dumps({"cmd": command})
+        self.emit("response_item", type="function_call", arguments=arguments, **call)
+
+    def marker_result(self, command: str, output: str) -> None:
+        self.marker_call(command)
+        self.emit(
+            "response_item", type="function_call_output", call_id="m", output=output
+        )
+
+    def test_command_with_half_of_an_emoji(self) -> None:
+        self.select(self.file)
+        self.marker_result(
+            marker_command("done", "abc:long") + " && echo \ud83d",
+            r.receipt(["done", "abc:long"]),
+        )
+        result = self.recover()
+        self.assertNotIn("unavailable", result)
+        self.assertNotIn("начало", result)
+
+    def test_escaped_emoji_is_the_same_command(self) -> None:
+        use = marker_command("use", "abc:long", str(self.file)) + " && echo 😀"
+        escaped = json.dumps({"cmd": use})
+        self.emit(
+            "response_item",
+            type="custom_tool_call",
+            name="exec",
+            call_id="m",
+            input=f"text(await tools.exec_command({escaped}))",
+        )
+        stamp = r.receipt(["use", "abc:long", str(self.file)])
+        self.emit(
+            "response_item", type="custom_tool_call_output", call_id="m", output=stamp
+        )
+        self.assertIn("начало", self.recover())
+        self.emit_command(use, stamp, status="failed", code=1)
+        self.assertNotIn("начало", self.recover())
+
+    def test_record_that_grows_while_it_is_read(self) -> None:
+        lines = r.log_lines(self.log, None)
+        next(lines)
+        with self.log.open("a") as stream:
+            stream.write('{"half')
+            stream.flush()
+            self.assertEqual(next(lines)[1], b'{"half')
+            stream.write('": 1}\n')
+        self.assertEqual(list(lines), [])
+
+    def saved_file(self) -> Path | None:
+        return next((self.home / "data/places").glob("*.json"), None)
+
+    def saved_place(self) -> int:
+        return self.reached()[1]
+
+    def reached(self) -> tuple[str, int]:
+        """The rollout and the place in it from which reading goes on."""
+        _, body = self.saved_file().read_text().split("\n")
+        _, file, offset, *_ = json.loads(body)
+        return file, offset
 
     def test_limit(self) -> None:
         self.select(self.file)
@@ -1823,6 +2058,26 @@ class Recovery(unittest.TestCase):
         old.write_bytes(old.read_bytes().replace(b'"test"', b'"else"'))
         self.assertNotIn("начало", self.recover())
 
+    def compressed(self, data: bytes) -> bytes:
+        """A single-segment Zstandard frame containing a final raw block."""
+        size = len(data).to_bytes(4, "little")
+        block = (len(data) * 8 + 1).to_bytes(3, "little")
+        return bytes.fromhex("28 b5 2f fd a0") + size + block + data
+
+    def test_place_before_a_compressed_log_is_kept(self) -> None:
+        self.select(self.file)
+        end = self.log.stat().st_size
+        self.revert(1)
+        self.emit("broken", text="message")
+        self.revert(2)
+        plain, middle = sorted(self.log.parent.glob("rollout-date-*"))
+        data = middle.read_bytes().replace(b'"broken"', b"broken()")
+        middle.with_suffix(".jsonl.zst").write_bytes(self.compressed(data))
+        middle.unlink()
+        with self.assertRaises(ValueError):
+            self.reads()
+        self.assertEqual(self.reached(), (str(plain), end))
+
     def test_zstd_reverted_prefix(self) -> None:
         ident = str(UUID(int=20))
         old = self.log.parent / f"rollout-prior-{ident}.jsonl.zst"
@@ -1830,14 +2085,7 @@ class Recovery(unittest.TestCase):
         self.tool_call("retained", "call_x")
         end = self.log.stat().st_size
         self.tool_call("discarded", "call_y")
-        data = self.log.read_bytes()
-        # Single-segment Zstandard frame containing a final raw block.
-        old.write_bytes(
-            bytes.fromhex("28 b5 2f fd a0")
-            + len(data).to_bytes(4, "little")
-            + (len(data) * 8 + 1).to_bytes(3, "little")
-            + data
-        )
+        old.write_bytes(self.compressed(self.log.read_bytes()))
         self.log.write_bytes(b"")
         self.emit(
             "session_meta",
@@ -1848,6 +2096,10 @@ class Recovery(unittest.TestCase):
         self.assertIn("начало", out)
         self.assertIn(f"retained call_x unresolved {old.name}:L3", out)
         self.assertNotIn("discarded", out)
+        # No place in a compressed log: it can only be read from its start.
+        with patch.object(r, "GIVE_UP", -1), self.assertRaises(TimeoutError):
+            self.reads()
+        self.assertIsNone(self.saved_file())
         old.write_bytes(old.read_bytes()[:100])
         self.assertIn("unavailable", self.recover())
 

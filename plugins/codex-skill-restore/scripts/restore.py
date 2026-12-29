@@ -29,6 +29,10 @@ HOME = Path.home()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").resolve()
 LIMIT = 128 * 1024
 WAIT = 8  # seconds for the plugins of the account; the hook after a tool has 15
+# Seconds for reading a log. The hook has 60 and also asks for the catalog.
+GIVE_UP = 45
+SAVE_EVERY = 10
+SLOW = 1  # a log read faster needs no saved place
 NAME = re.compile(r"(?:[\w.+-]+:)?[\w.+-]+(?: +[\w.+-]+)*")
 BLOCK = re.compile(
     r"<skill>\n<name>([^\n]+)</name>\n<path>([^\n]+)</path>\n(.*)\n</skill>", re.DOTALL
@@ -274,7 +278,7 @@ def catalog(cwd: str, paths: list[str]) -> Catalog:
             rpc(
                 1,
                 "initialize",
-                {"clientInfo": {"name": "skill_restore", "version": "0.1.4"}},
+                {"clientInfo": {"name": "skill_restore", "version": "0.1.5"}},
             )
             rpc(0, "initialized", {})
             for i in itertools.count(2):
@@ -495,11 +499,13 @@ def archive_lines(stream: BinaryIO) -> Iterator[bytes]:
 IMAGE_URL = re.compile(rb'"image_url":"data:image/[a-zA-Z0-9.+-]+;base64,')
 
 
-def fast_lines(stream: BinaryIO, end: int | None) -> Iterator[tuple[int, bytes]]:
+def fast_lines(
+    stream: BinaryIO, end: int | None, start: int = 0
+) -> Iterator[tuple[int, bytes]]:
     """Skip inline images when decoding large logs. Offsets refer to original bytes."""
     with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
         limit = min(len(data), end) if end is not None else len(data)
-        start = released = 0
+        released = start - start % mmap.PAGESIZE
         while start < limit:
             stop = data.find(b"\n", start, limit) + 1 or limit
             if (
@@ -525,21 +531,30 @@ def fast_lines(stream: BinaryIO, end: int | None) -> Iterator[tuple[int, bytes]]
                 released = boundary
 
 
-def log_lines(file: Path, end: int | None) -> Iterator[tuple[int, bytes]]:
+def log_lines(
+    file: Path, end: int | None, start: int = 0
+) -> Iterator[tuple[int, bytes]]:
     with file.open("rb") as stream:
         if file.suffix == ".zst":
             lines = archive_lines(stream)
         elif os.fstat(stream.fileno()).st_size > 32 * 1024 * 1024:
-            yield from fast_lines(stream, end)
+            yield from fast_lines(stream, end, start)
             return
         else:
+            stream.seek(start)
             lines = iter(stream)
-        pos = 0
-        for line in lines:
+        pos = start
+        while (end is None or pos < end) and (line := next(lines, b"")):
             pos += len(line)
             yield pos, line
-            if end is not None and pos >= end:
-                return
+            if not line.endswith(b"\n"):
+                return  # Codex is still writing it.
+
+
+class Place(NamedTuple):
+    file: str
+    offset: int
+    number: int
 
 
 def records(
@@ -548,7 +563,8 @@ def records(
     end: int | None = None,
     depth: int = 0,
     parent: str | None = None,
-) -> Iterator[tuple[Path, int, bytes]]:
+    start: Place | None = None,
+) -> Iterator[tuple[Path, int, int, bytes]]:
     """A revert stores only the retained byte range in the previous rollout."""
     if depth > 32 or not sid:
         raise ValueError("invalid history lineage")
@@ -561,7 +577,12 @@ def records(
         return
     if header["type"] != "session_meta" or meta.get("id") != sid:
         raise ValueError("wrong session")
+    last = 1
     base = meta.get("history_base")
+    if start and start.file == str(file):
+        # The saved state already holds the earlier rollouts.
+        base, pos, last = None, start.offset, start.number
+        lines = log_lines(file, end, pos)
     # A fork can revert to its own earlier log, never import a parent's skills.
     if base and base.get("thread_id") != meta.get("forked_from_id"):
         ident = str(uuid.UUID(base["thread_id"]))
@@ -577,11 +598,12 @@ def records(
         ):
             raise ValueError("invalid prefix")
         if cutoff:
-            yield from records(old, sid, cutoff, depth + 1, meta.get("forked_from_id"))
-    for number, (pos, line) in enumerate(lines, 2):
+            fork = meta.get("forked_from_id")
+            yield from records(old, sid, cutoff, depth + 1, fork, start)
+    for number, (pos, line) in enumerate(lines, last + 1):
         if end is not None and (pos > end or not line.endswith(b"\n")):
             raise ValueError("invalid prefix boundary")
-        yield file, number, line
+        yield file, number, pos, line
     if end is not None and pos != end:
         raise ValueError("short prefix")
 
@@ -839,8 +861,14 @@ def interrupted_record(exc: json.JSONDecodeError) -> bool:
     )
 
 
+def command_key(script: str) -> str:
+    """Compare commands without keeping their text, which can hold more than the marker."""
+    # An emoji escaped in JavaScript is two surrogates here. UTF-16 makes it one.
+    return digest(script.encode("utf-16", "surrogatepass"))
+
+
 class MarkerKey(NamedTuple):
-    script: str
+    script: str  # command_key()
     pid: str
     turn: str
 
@@ -855,6 +883,52 @@ class Checkpoint(NamedTuple):
     pending: bool
     window: str
     turn: str
+
+
+def bookmark(file: Path) -> Path | None:
+    if folder := os.getenv("PLUGIN_DATA"):
+        return Path(folder) / "places" / f"{digest(str(file).encode())}.json"
+    return None
+
+
+def mark(place: Place) -> list[str]:
+    """Tie a saved place to this parser and to the log before that place."""
+    code = Path(__file__).resolve()
+    with open(place.file, "rb") as stream:
+        stream.seek(max(0, place.offset - 4096))
+        before = stream.read(min(4096, place.offset))
+    return [str(code), digest(code.read_bytes()), digest(before)]
+
+
+def save_place(file: Path, place: Place, state: Json) -> None:
+    """Large logs take longer to read than a hook may run: go on from here next time."""
+    if not (target := bookmark(file)):
+        return
+    with suppress(OSError):
+        body = json.dumps([mark(place), *place, state])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_suffix(f".json{os.getpid()}")
+        part.touch(mode=0o600)
+        part.write_text(digest(body.encode()) + "\n" + body)
+        part.replace(target)
+        for old in target.parent.iterdir():
+            if old.stat().st_mtime < time.time() - 30 * 86400:
+                old.unlink()
+
+
+def saved_place(file: Path) -> tuple[Place, Json] | None:
+    """Return nothing for a missing, damaged or outdated place: read from the start."""
+    if not (target := bookmark(file)):
+        return None
+    with suppress(OSError, ValueError):
+        proof, body = target.read_text().split("\n")
+        if proof == digest(body.encode()):
+            marks, name, offset, number, state = json.loads(body)
+            place = Place(name, offset, number)
+            if marks == mark(place):
+                os.utime(target)
+                return place, state
+    return None
 
 
 def active_skills(changes: list[Skill], retracted: set[int]) -> dict[str, Skill]:
@@ -906,6 +980,59 @@ def history(file: Path, sid: str) -> History:
     window = turn = ""
     turns: list[Checkpoint] = []
     events: list[ToolEvent] = []
+
+    begun = time.monotonic()
+    due = begun + SAVE_EVERY
+    place = None
+    if saved := saved_place(file):
+        place, state = saved
+        rows = [(MarkerKey(*row[:3]), range(*row[3:])) for row in state["table"]]
+        changes = [Skill(*row) for row in state["changes"]]
+        retracted = set(state["retracted"])
+        calls = {key: tuple(row) for key, row in state["calls"].items()}
+        wrappers, wrapper_cells = state["wrappers"], state["wrapper_cells"]
+        outstanding = Counter({tuple(key): n for *key, n in state["outstanding"]})
+        delivered = dict(rows[i] for i in state["delivered"])
+        disabled = set(state["disabled"])
+        incomplete, pending, window, turn = state["now"]
+        turns = [
+            Checkpoint(
+                *row[:2],
+                dict(rows[i] for i in row[2]),
+                set(row[3]),
+                set(row[4]),
+                *row[5:],
+            )
+            for row in state["turns"]
+        ]
+        events = [ToolEvent(*row[:5], tuple(row[5]), row[6]) for row in state["events"]]
+
+    def save() -> None:
+        # Each turn keeps the marks before it: write a mark once, then its number.
+        table: dict[tuple[str | int, ...], int] = {}
+
+        def pack(ranges: dict[MarkerKey, range]) -> list[int]:
+            rows = ((*key, found.start, found.stop) for key, found in ranges.items())
+            return [table.setdefault(row, len(table)) for row in rows]
+
+        state = {
+            "changes": changes,
+            "retracted": list(retracted),
+            "calls": calls,
+            "wrappers": wrappers,
+            "wrapper_cells": wrapper_cells,
+            "outstanding": [[*key, n] for key, n in outstanding.items()],
+            "delivered": pack(delivered),
+            "disabled": list(disabled),
+            "now": [incomplete, pending, window, turn],
+            "turns": [
+                [*row[:2], pack(row[2]), list(row[3]), list(row[4]), *row[5:]]
+                for row in turns
+            ],
+            "events": events,
+            "table": list(table),
+        }
+        save_place(file, place, state)
 
     def prior_delivery(key: MarkerKey, commands: list[list[str]]) -> range | None:
         """Match a completion to its original turn, even after a new request."""
@@ -1013,7 +1140,20 @@ def history(file: Path, sid: str) -> History:
                 incomplete = True
             delivered[key] = range(begin, len(changes))
 
-    for source, number, line in records(file, sid):
+    advanced = False
+    for source, number, pos, line in records(file, sid, start=place):
+        now = time.monotonic()
+        # Reading cannot go on after an unfinished record or in an archive.
+        solid = line.endswith(b"\n") and source.suffix == ".jsonl"
+        # Everything before this record is in the state.
+        late = advanced and now - begun > GIVE_UP
+        if place and (late or now > due or not solid and now - begun > SLOW):
+            save()
+            due = now + SAVE_EVERY
+        if late:
+            raise TimeoutError("the log takes too long")
+        advanced = True
+        place = Place(str(source), pos, number) if solid else None
         # Test the protocol header first. Most message bodies are unrelated
         # to recovery and can include megabytes of inline media.
         if b'"payload":{"type":"message","role":"assistant"' in line[:256]:
@@ -1081,7 +1221,7 @@ def history(file: Path, sid: str) -> History:
                 if commands := marker_commands(command, replay=True):
                     register(
                         MarkerKey(
-                            command,
+                            command_key(command),
                             str(item.get("process_id") or ""),
                             p.get("turn_id") or "",
                         ),
@@ -1193,7 +1333,7 @@ def history(file: Path, sid: str) -> History:
                 outstanding.clear()
             script = marker_script(command) if executor else ""
             if commands := marker_commands(script, replay=True):
-                calls[p["call_id"]] = (script, commands, turn)
+                calls[p["call_id"]] = (command_key(script), commands, turn)
             elif ident := token(p.get("call_id")):
                 if executor and isinstance(command, str) and "restore.py" in command:
                     wrappers[ident] = turn
@@ -1237,6 +1377,8 @@ def history(file: Path, sid: str) -> History:
                         cell=cell,
                     )
                 )
+    if place and time.monotonic() - begun > SLOW:
+        save()
     return History(
         active_skills(changes, retracted),
         disabled,
@@ -1754,7 +1896,8 @@ def session(event: Json) -> str:
             return ""
         return prefix + tool_summary(state.tools, LIMIT - len(prefix.encode()))
     except RECOVERY_ERRORS:
-        return prefix + UNAVAILABLE
+        # Nor does a failure: starting with FOCUS would close the recovery.
+        return UNAVAILABLE.strip() + "\n" + prefix
 
 
 if __name__ == "__main__":
